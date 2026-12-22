@@ -334,30 +334,78 @@ def sig_link():
     return f"https://t.me/{CHANNEL[1:]}" if CHANNEL.startswith("@") else ""
 
 
+def sig_cfg(d=None):
+    """Signature settings: global defaults, overridden per post."""
+    cfg = {"on": settings.get("sig_on", True), "text": settings.get("sig_text", "omidaw"),
+           "emojis": settings.get("sig_emojis", ""), "link": settings.get("sig_link", True),
+           "pos": settings.get("sig_pos", "bottom")}
+    if d is not None:
+        cfg.update(d.get("sigcfg", {}))
+        if d.get("nosig"):
+            cfg["on"] = False
+    return cfg
+
+
+def cfg_set(scope, key, val):
+    if scope == "g":
+        settings[{"on": "sig_on", "text": "sig_text", "emojis": "sig_emojis",
+                  "link": "sig_link", "pos": "sig_pos"}[key]] = val
+        save_settings()
+    else:
+        drafts[scope].setdefault("sigcfg", {})[key] = val
+        drafts[scope].pop("nosig", None)
+        save()
+
+
 def sig_enabled(d=None):
-    if not settings.get("sig_on", True) or not sig_link():
-        return False
-    return not (d is not None and d.get("nosig"))
+    return bool(sig_cfg(d)["on"])
 
 
-def add_sig(text, ents, limit):
-    """Append a clickable signature at the end. Returns (text, entities) or None if too long."""
-    name = settings.get("sig_text", "omidaw")
-    prefix = (text + "\n\n") if text else ""
-    new = prefix + name
+def add_sig(text, ents, limit, cfg=None):
+    """Add the signature block (text + optional emoji line, optionally a channel link)."""
+    cfg = cfg or sig_cfg()
+    name = cfg["text"]
+    block = name + ("\n" + cfg["emojis"] if cfg["emojis"] else "")
+    if cfg.get("pos") == "top":
+        head = block + "\n\n"
+        new = head + text if text else block
+        shift = u16(head) if text else 0
+        sig_off = 0
+    else:
+        prefix = (text + "\n\n") if text else ""
+        new = prefix + block
+        shift = 0
+        sig_off = u16(prefix)
     if u16(new) > limit:
         return None
-    ents = list(ents) + [{"type": "text_link", "offset": u16(prefix),
-                          "length": u16(name), "url": sig_link()}]
-    return new, ents
+    out = [dict(e, offset=e["offset"] + shift) for e in ents]
+    if cfg.get("link", True) and sig_link():
+        out.append({"type": "text_link", "offset": sig_off, "length": u16(name), "url": sig_link()})
+    out.sort(key=lambda e: e["offset"])
+    return new, out
 
 
 def has_link(ents):
     return any(e.get("type") in ("url", "text_link") for e in ents)
 
 
+def compose(d):
+    """Final text/caption of a draft (with signature when enabled)."""
+    text, ents = d.get("text", ""), d.get("ents", [])
+    plain = {"mode": "plain", "text": text, "ents": ents, "note": "", "no_preview": False}
+    if d.get("existing") or "is_text" not in d or not sig_enabled(d):
+        return plain
+    res = add_sig(text, ents, 4096 if d["is_text"] else 1024, sig_cfg(d))
+    if not res:
+        plain["note"] = "⚠️ متن برای امضا زیادی طولانیه" if d["is_text"] else \
+            "⚠️ کپشن برای امضا زیادی طولانیه (حداکثر ۱۰۲۴ کاراکتر)"
+        return plain
+    return {"mode": "text" if d["is_text"] else "caption", "text": res[0], "ents": res[1],
+            "note": "", "no_preview": not has_link(ents)}
+
+
 def deliver(did, chat):
-    """Send the draft to `chat` (preview or channel), with the signature. Returns (response, note)."""
+    """Send the draft to `chat` (preview or channel). Returns (response, note)."""
     d = drafts[did]
     base = {"chat_id": chat}
     mk = build_markup(did)
@@ -369,26 +417,43 @@ def deliver(did, chat):
     def plain():
         return call("copyMessage", from_chat_id=OWNER, message_id=d["mid"], **base)
 
-    if sig_enabled(d) and "is_text" in d:
-        ents = d.get("ents", [])
-        if d["is_text"]:
-            res = add_sig(d.get("text", ""), ents, 4096)
-            if not res:
-                return plain(), "⚠️ متن برای امضا زیادی طولانیه"
-            args = dict(base, text=res[0], entities=res[1])
-            if not has_link(ents):
-                args["link_preview_options"] = {"is_disabled": True}
-            r = call("sendMessage", **args)
-        else:
-            res = add_sig(d.get("text", ""), ents, 1024)
-            if not res:
-                return plain(), "⚠️ کپشن برای امضا زیادی طولانیه (حداکثر ۱۰۲۴ کاراکتر)"
-            r = call("copyMessage", from_chat_id=OWNER, message_id=d["mid"],
-                     caption=res[0], caption_entities=res[1], **base)
-        if r.get("ok"):
-            return r, ""
-        return plain(), "⚠️ امضا اعمال نشد: " + err(r)
-    return plain(), ""
+    comp = compose(d)
+    if comp["mode"] == "text":
+        args = dict(base, text=comp["text"], entities=comp["ents"])
+        if comp["no_preview"]:
+            args["link_preview_options"] = {"is_disabled": True}
+        r = call("sendMessage", **args)
+    elif comp["mode"] == "caption":
+        r = call("copyMessage", from_chat_id=OWNER, message_id=d["mid"],
+                 caption=comp["text"], caption_entities=comp["ents"], **base)
+    else:
+        return plain(), comp["note"]
+    if r.get("ok"):
+        return r, ""
+    return plain(), "⚠️ امضا اعمال نشد: " + err(r)
+
+
+def refresh_preview_full(did):
+    """Edit the preview message in place (text/caption/buttons). '' = ok, None = cannot edit."""
+    d = drafts[did]
+    if not d.get("pv"):
+        return ""
+    if d.get("existing") or "is_text" not in d:
+        return None
+    comp = compose(d)
+    mk = build_markup(did)
+    if d["is_text"]:
+        args = dict(chat_id=OWNER, message_id=d["pv"], text=comp["text"],
+                    entities=comp["ents"], reply_markup=mk)
+        if comp["mode"] == "text" and comp["no_preview"]:
+            args["link_preview_options"] = {"is_disabled": True}
+        r = call("editMessageText", **args)
+    else:
+        r = call("editMessageCaption", chat_id=OWNER, message_id=d["pv"], caption=comp["text"],
+                 caption_entities=comp["ents"], reply_markup=mk)
+    if r.get("ok") or "not modified" in err(r):
+        return comp["note"]
+    return "⚠️ " + err(r)
 
 
 def send_preview(did):
@@ -482,10 +547,10 @@ def apply_manual_sig(m):
     if not is_text and not any(k in m for k in ("photo", "video", "audio", "document",
                                                 "animation", "voice")):
         return
-    name = settings.get("sig_text", "omidaw")
-    if body.rstrip().endswith(name):
+    cfg = sig_cfg()
+    if cfg["text"] in body:
         return
-    res = add_sig(body, ents, 4096 if is_text else 1024)
+    res = add_sig(body, ents, 4096 if is_text else 1024, cfg)
     if not res:
         return
     args = dict(chat_id=m["chat"]["id"], message_id=m["message_id"])
@@ -594,8 +659,7 @@ def screen_settings():
             [B(f"📥 پرسیدن برای پست‌های جدید: {'روشن ✅' if ask else 'خاموش ⛔'}", "ak")]]
     if tpl:
         rows.append([B("🗑 حذف قالب پیش‌فرض", "tpd")])
-    rows.append([B(f"✍️ امضای خودکار: {'روشن ✅' if settings.get('sig_on', True) else 'خاموش ⛔'}", "sgs")])
-    rows.append([B(f"✏️ متن امضا: {settings.get('sig_text', 'omidaw')}", "sgt")])
+    rows.append([B("✍️ امضای پیش‌فرض (متن، ایموجی، لینک، جایگاه)", "sx:g")])
     rows.append([B(f"✍️ امضا روی پست‌های دستی: {'روشن ✅' if settings.get('sig_manual') else 'خاموش ⛔'}", "sgm")])
     rows.append([B("🏠 منو", "m")])
     return (f"⚡ ریکشن خودکار بات: {cur or 'خاموش'}\n"
@@ -666,8 +730,24 @@ def screen_prompt(text, cancel):
     return text, kb([B("❌ لغو", cancel)])
 
 
+def count_btns(d):
+    return sum(len(r) for r in d["rows"])
+
+
+def sched_line(did):
+    d = drafts[did]
+    if d.get("published"):
+        return ""
+    if d.get("queued") and did in queue_list():
+        return f"📥 توی صف انتشار (جایگاه {queue_list().index(did) + 1})"
+    if d.get("at"):
+        return f"⏰ زمان‌بندی‌شده: {fmt_ts(d['at'])} ({tz_label()})"
+    return "انتشار: دستی (هنوز توی صف یا زمان‌بندی نیست)"
+
+
 def screen_draft(did, note=""):
     d = drafts[did]
+    n = count_btns(d)
     if d.get("existing"):
         lines = [f"🔗 دکمه برای پست کانال (#{d['cmid']})" + ("  (اعمال شده ✅)" if d.get("published") else "")]
         if post_link(d["cmid"]):
@@ -676,39 +756,30 @@ def screen_draft(did, note=""):
         lines = [f"✏️ پیش‌نویس #{did}" + ("  (منتشر شده ✅)" if d.get("published") else "")]
     if note:
         lines.append("\n" + note)
-    n = 0
-    for row in d["rows"]:
-        for b in row:
-            n += 1
-    lines.append(f"\nتعداد دکمه‌ها: {n}")
-    if d.get("queued") and not d.get("published") and did in queue_list():
-        lines.append(f"📥 توی صف انتشار (جایگاه {queue_list().index(did) + 1})")
-    if d.get("at") and not d.get("published"):
-        lines.append(f"⏰ زمان‌بندی‌شده: {fmt_ts(d['at'])} ({tz_label()})")
+    lines.append(f"\n🔘 دکمه‌ها: {n}")
+    if not d.get("existing"):
+        cfg = sig_cfg(d)
+        if cfg["on"]:
+            lines.append(f"✍️ امضا: «{cfg['text']}»" + (f" + {cfg['emojis']}" if cfg["emojis"] else "")
+                         + (" (بالای پست)" if cfg["pos"] == "top" else ""))
+        else:
+            lines.append("✍️ امضا: خاموش")
+        if sched_line(did):
+            lines.append(sched_line(did))
     if rx_line(d):
         lines.append(rx_line(d) + "\n(ممکنه چند دقیقه تأخیر داشته باشه)")
-    rows = [[B("➕ افزودن دکمه", f"add:{did}")]]
-    if n:
-        rows.append([B("✏️ ویرایش دکمه‌ها", f"sel:{did}")])
-    if n:
-        rows.append([B("💾 ذخیره به‌عنوان قالب پیش‌فرض", f"tpl:{did}")])
-    if not d.get("existing"):
-        on = sig_enabled(d)
-        rows.append([B(f"✍️ امضا زیر پست: {'روشن ✅' if on else 'خاموش ⛔'}", f"sg:{did}")])
     if d.get("existing"):
-        rows.append([B("✅ اعمال دکمه‌ها روی پست کانال", f"upd:{did}")])
+        rows = [[B(f"🔘 دکمه‌ها ({n})", f"bt:{did}")],
+                [B("✅ اعمال دکمه‌ها روی پست کانال", f"upd:{did}")]]
     else:
-        rows.append([B("🔄 تغییر محتوای پست", f"cont:{did}")])
+        rows = [[B(f"🔘 دکمه‌ها ({n})", f"bt:{did}"), B("✍️ امضا", f"sx:{did}")]]
+        second = []
+        if not d.get("published"):
+            second.append(B("⏰ صف و زمان‌بندی", f"sc:{did}"))
+        second.append(B("🔄 تغییر محتوا", f"cont:{did}"))
+        rows.append(second)
         if d.get("published") and d.get("cmid"):
             rows.append([B("🔄 به‌روزرسانی دکمه‌ها در کانال", f"upd:{did}")])
-        if not d.get("published"):
-            if d.get("queued"):
-                rows.append([B("⬆️", f"qm:{did}:up"), B("⬇️", f"qm:{did}:down"),
-                             B("❌ خروج از صف", f"qr:{did}")])
-            elif d.get("at"):
-                rows.append([B("❌ لغو زمان‌بندی", f"atx:{did}")])
-            else:
-                rows.append([B("📥 افزودن به صف", f"qa:{did}"), B("⏰ زمان‌بندی دقیق", f"at:{did}")])
         rows.append([B("🚀 انتشار در کانال", f"pub:{did}")])
     last = [B("🏠 منو", "m")]
     if not d.get("published"):
@@ -717,17 +788,94 @@ def screen_draft(did, note=""):
     return "\n".join(lines), kb(*rows)
 
 
+def screen_btns(did, note=""):
+    d = drafts[did]
+    n = count_btns(d)
+    lines = [f"🔘 دکمه‌های این پست ({n})"]
+    if note:
+        lines.append("\n" + note)
+    icons = {"url": "🔗", "pop": "💬", "vote": "👍"}
+    for row in d["rows"]:
+        lines.append("• " + "  |  ".join(f"{icons[b['kind']]} {b['text']}" for b in row))
+    if not n:
+        lines.append("\nهنوز دکمه‌ای نداری.")
+    rows = [[B("➕ افزودن دکمه", f"add:{did}")]]
+    if n:
+        rows.append([B("✏️ ویرایش دکمه‌ها", f"sel:{did}")])
+        rows.append([B("💾 ذخیره به‌عنوان قالب", f"tpl:{did}")])
+    if settings.get("template"):
+        rows.append([B("⚡ اعمال قالب پیش‌فرض", f"tpa:{did}")])
+    if n:
+        rows.append([B("🧹 حذف همه‌ی دکمه‌ها", f"bx:{did}")])
+    rows.append([B("🔙 بازگشت", f"cx:{did}")])
+    return "\n".join(lines), kb(*rows)
+
+
+def sig_scope_cfg(scope):
+    return sig_cfg() if scope == "g" else sig_cfg(drafts[scope])
+
+
+def screen_sig(scope, note=""):
+    cfg = sig_scope_cfg(scope)
+    glob = scope == "g"
+    lines = ["✍️ امضای پیش‌فرض همه‌ی پست‌ها" if glob else f"✍️ امضای این پست (#{scope})"]
+    if note:
+        lines.append("\n" + note)
+    lines.append(f"\nوضعیت: {'روشن ✅' if cfg['on'] else 'خاموش ⛔'}")
+    lines.append(f"متن: {cfg['text']}")
+    lines.append(f"لینک به کانال: {'روشن' if cfg['link'] else 'خاموش'}"
+                 + ("" if sig_link() else " (کانال username نداره، لینک ساخته نمی‌شه)"))
+    lines.append(f"ایموجی زیر امضا: {cfg['emojis'] or 'ندارد'}")
+    lines.append(f"جایگاه: {'بالای پست' if cfg['pos'] == 'top' else 'پایین پست'}")
+    lines.append("\nپیش‌نمایش امضا:\n" + cfg["text"] + ("\n" + cfg["emojis"] if cfg["emojis"] else ""))
+    lines.append("\nایموجی‌ها فقط معمولی هستن (ایموجی پرمیوم توی امضای بات کار نمی‌کنه).")
+    if not glob:
+        lines.append("این تنظیمات فقط برای همین پسته؛ پیش‌فرض همه از ⚙️ تنظیمات عوض می‌شه.")
+    rows = [[B("🔴 خاموش کن" if cfg["on"] else "🟢 روشن کن", f"sxo:{scope}")],
+            [B("✏️ متن امضا", f"sxt:{scope}"), B("😀 ایموجی زیر امضا", f"sxe:{scope}")],
+            [B(f"🔗 لینک: {'روشن' if cfg['link'] else 'خاموش'}", f"sxl:{scope}"),
+             B(f"📍 جایگاه: {'بالا' if cfg['pos'] == 'top' else 'پایین'}", f"sxp:{scope}")]]
+    if cfg["emojis"]:
+        rows.append([B("🚫 حذف ایموجی‌ها", f"sxc:{scope}")])
+    if not glob:
+        rows.append([B("♻️ برگشت به پیش‌فرض", f"sxr:{scope}"), B("💾 این رو پیش‌فرض کن", f"sxg:{scope}")])
+    rows.append([B("🔙 بازگشت", "st" if glob else f"cx:{scope}")])
+    return "\n".join(lines), kb(*rows)
+
+
+def screen_sched(did, note=""):
+    d = drafts[did]
+    lines = [f"⏰ صف و زمان‌بندی پست #{did}"]
+    if note:
+        lines.append("\n" + note)
+    lines.append(f"\n🕒 الان: {now_local().strftime('%Y-%m-%d %H:%M')} ({tz_label()})")
+    lines.append("ساعت‌های صف: " + " · ".join(slots()))
+    lines.append("\n" + (sched_line(did) or "این پست منتشر شده."))
+    rows = []
+    if not d.get("published"):
+        if d.get("queued"):
+            rows.append([B("⬆️", f"qm:{did}:up"), B("⬇️", f"qm:{did}:down"), B("❌ خروج از صف", f"qr:{did}")])
+        elif d.get("at"):
+            rows.append([B("❌ لغو زمان‌بندی", f"atx:{did}")])
+        else:
+            rows.append([B("📥 افزودن به صف", f"qa:{did}"), B("⏰ زمان‌بندی دقیق", f"at:{did}")])
+        rows.append([B("🚀 انتشار همین الان", f"pub:{did}")])
+    rows.append([B("🗓 مشاهده‌ی صف", "q")])
+    rows.append([B("🔙 بازگشت", f"cx:{did}")])
+    return "\n".join(lines), kb(*rows)
+
+
 def screen_kind(did):
     return ("نوع دکمه چیه؟",
             kb([B("🔗 لینک", f"k:{did}:url"), B("💬 پاپ‌آپ (نمایش متن)", f"k:{did}:pop")],
                [B("👍 لایک / رأی (با شمارنده)", f"k:{did}:vote")],
-               [B("❌ لغو", f"cx:{did}")]))
+               [B("❌ لغو", f"bt:{did}")]))
 
 
 def screen_pos(did):
     return ("دکمه کجا قرار بگیره؟",
             kb([B("⬇️ ردیف جدید", f"pos:{did}:new"), B("➡️ کنار آخرین دکمه", f"pos:{did}:same")],
-               [B("❌ لغو", f"cx:{did}")]))
+               [B("❌ لغو", f"bt:{did}")]))
 
 
 def screen_buttons(did):
@@ -735,7 +883,7 @@ def screen_buttons(did):
     for row in drafts[did]["rows"]:
         rows.append([B({"url": "🔗 ", "pop": "💬 ", "vote": "👍 "}[b["kind"]] + b["text"], f"b:{did}:{b['id']}")
                      for b in row])
-    rows.append([B("🔙 بازگشت", f"cx:{did}")])
+    rows.append([B("🔙 بازگشت", f"bt:{did}")])
     return "کدوم دکمه رو ویرایش کنم؟", kb(*rows)
 
 
@@ -852,7 +1000,7 @@ def finish_add(did, btn):
     else:
         add_button(did, btn, False)
         state.clear()
-        show(screen_draft(did, refresh_preview(did) or "✅ دکمه اضافه شد"))
+        show(screen_btns(did, refresh_preview(did) or "✅ دکمه اضافه شد"))
 
 
 def handle_input(m):
@@ -891,17 +1039,29 @@ def handle_input(m):
     elif mode == "add_label":
         state.update(mode="add_value", label=text)
         if state["kind"] == "url":
-            show(screen_prompt("لینک رو بفرست (باید با https:// شروع بشه):", f"cx:{did}"))
+            show(screen_prompt("لینک رو بفرست (باید با https:// شروع بشه):", f"bt:{did}"))
         else:
-            show(screen_prompt("متنی که با کلیک نمایش داده بشه رو بفرست (حداکثر ۲۰۰ کاراکتر):", f"cx:{did}"))
+            show(screen_prompt("متنی که با کلیک نمایش داده بشه رو بفرست (حداکثر ۲۰۰ کاراکتر):", f"bt:{did}"))
 
     elif mode == "add_value":
         if state["kind"] == "url" and not text.startswith(("http://", "https://", "tg://")):
-            show(screen_prompt("⚠️ لینک باید با https:// یا tg:// شروع بشه. دوباره بفرست:", f"cx:{did}"))
+            show(screen_prompt("⚠️ لینک باید با https:// یا tg:// شروع بشه. دوباره بفرست:", f"bt:{did}"))
             return
         btn = {"text": state["label"], "kind": state["kind"], "value": text[:200] if state["kind"] == "pop" else text,
                "style": None, "emoji": None}
         finish_add(did, btn)
+
+    elif mode in ("psig_text", "psig_emoji"):
+        if mode == "psig_text":
+            cfg_set(did, "text", text[:60])
+        else:
+            cfg_set(did, "emojis", text[:30])
+        state.clear()
+        note = "✅ ذخیره شد"
+        if did != "g":
+            e = refresh_preview_full(did)
+            note = e if e else ("✅ ذخیره شد" if e == "" else "✅ ذخیره شد (پیش‌نمایش آپدیت نشد)")
+        show(screen_sig(did, note))
 
     elif mode == "set_slots":
         sl = parse_slots(text)
@@ -929,13 +1089,13 @@ def handle_input(m):
         ts = parse_at(text)
         if not ts:
             show(screen_prompt("⚠️ فرمت درست نیست یا زمان گذشته. مثال: 21:30 یا 2026-12-25 21:30",
-                               f"cx:{did}"))
+                               f"sc:{did}"))
             return
         drafts[did]["at"] = ts
         drafts[did]["queued"] = False
         save()
         state.clear()
-        show(screen_draft(did, "⏰ زمان‌بندی شد"))
+        show(screen_sched(did, "⏰ زمان‌بندی شد"))
 
     elif mode == "set_sig":
         settings["sig_text"] = text[:60]
@@ -1077,6 +1237,43 @@ def handle_callback(cq):
     bid = p[2] if len(p) > 2 else None
     alert = None
 
+    if cmd.startswith("sx"):
+        scope = did
+        if scope != "g" and scope not in drafts:
+            show(screen_main())
+            call("answerCallbackQuery", callback_query_id=qid)
+            return
+        note = ""
+        if cmd == "sxo":
+            cfg_set(scope, "on", not sig_scope_cfg(scope)["on"])
+        elif cmd == "sxl":
+            cfg_set(scope, "link", not sig_scope_cfg(scope)["link"])
+        elif cmd == "sxp":
+            cfg_set(scope, "pos", "top" if sig_scope_cfg(scope)["pos"] != "top" else "bottom")
+        elif cmd == "sxc":
+            cfg_set(scope, "emojis", "")
+        elif cmd == "sxr" and scope != "g":
+            drafts[scope].pop("sigcfg", None)
+            drafts[scope].pop("nosig", None)
+            save()
+        elif cmd == "sxg" and scope != "g":
+            c = sig_cfg(drafts[scope])
+            for k in ("on", "text", "emojis", "link", "pos"):
+                cfg_set("g", k, c[k])
+            note = "✅ به‌عنوان پیش‌فرض همه‌ی پست‌ها ذخیره شد"
+        elif cmd in ("sxt", "sxe"):
+            state.update(mode="psig_text" if cmd == "sxt" else "psig_emoji", did=scope)
+            prompt = ("متن امضا رو بفرست (مثلاً omidaw):" if cmd == "sxt" else
+                      "ایموجی‌هایی که زیر امضا بیاد رو بفرست (مثلاً 🎧🔥):")
+            show(screen_prompt(prompt, f"sx:{scope}"))
+            call("answerCallbackQuery", callback_query_id=qid)
+            return
+        if scope != "g" and cmd != "sx":
+            e = refresh_preview_full(scope)
+            note = note or ("✅ ذخیره شد" if e == "" else (e or "✅ ذخیره شد (پیش‌نمایش آپدیت نشد)"))
+        show(screen_sig(scope, note))
+        call("answerCallbackQuery", callback_query_id=qid)
+        return
     if cmd == "q":
         show(screen_queue())
         call("answerCallbackQuery", callback_query_id=qid)
@@ -1179,6 +1376,17 @@ def handle_callback(cq):
         open_editor(did)
     elif cmd == "cx":
         show(screen_draft(did))
+    elif cmd == "bt":
+        show(screen_btns(did))
+    elif cmd == "sc":
+        show(screen_sched(did))
+    elif cmd == "tpa":
+        apply_template(did)
+        show(screen_btns(did, refresh_preview(did) or "✅ قالب اعمال شد"))
+    elif cmd == "bx":
+        drafts[did]["rows"] = []
+        save()
+        show(screen_btns(did, refresh_preview(did) or "🧹 همه‌ی دکمه‌ها حذف شد"))
     elif cmd == "cont":
         state.update(mode="content_replace", did=did)
         show(screen_prompt("📥 محتوای جدید رو بفرست:", f"cx:{did}"))
@@ -1186,7 +1394,7 @@ def handle_callback(cq):
         show(screen_kind(did))
     elif cmd == "k":
         state.update(mode="add_label", did=did, kind=p[2])
-        show(screen_prompt("متن روی دکمه رو بفرست:", f"cx:{did}"))
+        show(screen_prompt("متن روی دکمه رو بفرست:", f"bt:{did}"))
     elif cmd == "pos":
         btn = PENDING.pop(did, None)
         if btn:
@@ -1194,7 +1402,7 @@ def handle_callback(cq):
             note = refresh_preview(did) or "✅ دکمه اضافه شد"
         else:
             note = ""
-        show(screen_draft(did, note))
+        show(screen_btns(did, note))
     elif cmd == "sel":
         show(screen_buttons(did))
     elif cmd == "b":
@@ -1239,7 +1447,7 @@ def handle_callback(cq):
         d["rows"] = [[b for b in row if b["id"] != int(bid)] for row in d["rows"]]
         d["rows"] = [row for row in d["rows"] if row]
         save()
-        show(screen_draft(did, refresh_preview(did) or "🗑 دکمه حذف شد"))
+        show(screen_btns(did, refresh_preview(did) or "🗑 دکمه حذف شد"))
     elif cmd == "pub":
         ok, alert = publish_draft(did)
         alert = alert[:200]
@@ -1251,11 +1459,11 @@ def handle_callback(cq):
         d.pop("at", None)
         d["q_order"] = max([x.get("q_order", 0) for x in drafts.values()] + [0]) + 1
         save()
-        show(screen_draft(did, "✅ به صف اضافه شد"))
+        show(screen_sched(did, "✅ به صف اضافه شد"))
     elif cmd == "qr":
         drafts[did]["queued"] = False
         save()
-        show(screen_draft(did, "از صف خارج شد"))
+        show(screen_sched(did, "از صف خارج شد"))
     elif cmd == "qm":
         q = queue_list()
         if did in q:
@@ -1267,15 +1475,15 @@ def handle_callback(cq):
                 if a_["q_order"] == b_["q_order"]:
                     a_["q_order"] += 1 if bid == "down" else -1
                 save()
-        show(screen_draft(did))
+        show(screen_sched(did))
     elif cmd == "at":
         state.update(mode="set_at", did=did)
         show(screen_prompt(f"زمان انتشار رو بفرست ({tz_label()}، الان {now_local().strftime('%H:%M')}):\n"
-                           "• فقط ساعت: 21:30\n• تاریخ و ساعت میلادی: 2026-12-25 21:30", f"cx:{did}"))
+                           "• فقط ساعت: 21:30\n• تاریخ و ساعت میلادی: 2026-12-25 21:30", f"sc:{did}"))
     elif cmd == "atx":
         drafts[did].pop("at", None)
         save()
-        show(screen_draft(did, "زمان‌بندی لغو شد"))
+        show(screen_sched(did, "زمان‌بندی لغو شد"))
     elif cmd == "sg":
         drafts[did]["nosig"] = not drafts[did].get("nosig", False)
         save()
@@ -1355,4 +1563,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
