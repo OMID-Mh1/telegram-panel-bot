@@ -1,13 +1,25 @@
 import json
 import os
+import re
 import time
+from datetime import datetime, timedelta, timezone
 import urllib.request
 import urllib.error
 
 # ====== SETTINGS ======
-TOKEN = "8283522134:AAHyaL9kwGUUG1U2WbbuqbgCuDcJKOmXR6Y"
-OWNER = 1360855756
-CHANNEL = "@omidaw"
+def env(*names, default=""):
+    for n in names:
+        v = os.environ.get(n)
+        if v and v.strip():
+            return v.strip()
+    return default
+
+
+# Values come from the host's Environment Variables if they exist
+# (BOT_TOKEN / OWNER_ID / CHANNEL); otherwise edit the defaults here.
+TOKEN = env("BOT_TOKEN", "TOKEN", "TELEGRAM_TOKEN", default="PUT_YOUR_TOKEN_HERE")
+OWNER = int(env("OWNER_ID", "OWNER", default="1360855756"))
+CHANNEL = env("CHANNEL", default="@omidaw")
 # Proxy (only if Telegram is blocked and your VPN is a proxy-type app).
 # Leave empty "" if your VPN works for the whole system.
 # Example: PROXY = "http://127.0.0.1:10809"
@@ -139,19 +151,253 @@ def build_markup(did):
 
 
 # ---------------------------------------------------------------- preview
-def send_preview(did):
-    d = drafts[did]
-    if d.get("existing"):
-        args = dict(chat_id=OWNER, from_chat_id=CHANNEL, message_id=d["cmid"])
+DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+DEFAULT_SLOTS = ["08:00", "20:00"]
+
+
+def tz_minutes():
+    return settings.get("tz", 210)      # default: Tehran (UTC+3:30)
+
+
+def tz_label():
+    m = tz_minutes()
+    return f"UTC{'+' if m >= 0 else '-'}{abs(m) // 60}:{abs(m) % 60:02d}"
+
+
+def now_local():
+    return datetime.now(timezone(timedelta(minutes=tz_minutes())))
+
+
+def slots():
+    return sorted(settings.get("slots", DEFAULT_SLOTS))
+
+
+def mark_passed_slots():
+    """After changing slots/timezone: slots already past today must not fire."""
+    now = now_local()
+    last = settings.setdefault("last_slot", {})
+    for sl in slots():
+        h, mi = map(int, sl.split(":"))
+        if now >= now.replace(hour=h, minute=mi, second=0, microsecond=0):
+            last[sl] = now.strftime("%Y-%m-%d")
+    save_settings()
+
+
+def parse_slots(text):
+    out = []
+    for tok in re.split(r"[\s,،;]+", text.translate(DIGITS).strip()):
+        if not tok:
+            continue
+        m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?", tok)
+        if not m or int(m.group(1)) > 23 or int(m.group(2) or 0) > 59:
+            return None
+        out.append(f"{int(m.group(1)):02d}:{int(m.group(2) or 0):02d}")
+    out = sorted(set(out))
+    return out if 1 <= len(out) <= 8 else None
+
+
+def parse_tz(text):
+    t = text.translate(DIGITS).replace("UTC", "").strip()
+    m = re.fullmatch(r"([+-]?)(\d{1,2})(?::(\d{2}))?", t)
+    if m:
+        mins = int(m.group(2)) * 60 + int(m.group(3) or 0)
+        mins = -mins if m.group(1) == "-" else mins
     else:
-        args = dict(chat_id=OWNER, from_chat_id=OWNER, message_id=d["mid"])
+        try:
+            mins = int(round(float(t) * 60))
+        except ValueError:
+            return None
+    return mins if -720 <= mins <= 840 else None
+
+
+def parse_at(text):
+    t = text.translate(DIGITS).strip()
+    now = now_local()
+    try:
+        m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})", t)
+        if m:
+            dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                          int(m.group(4)), int(m.group(5)), tzinfo=now.tzinfo)
+        else:
+            m = re.fullmatch(r"(\d{1,2}):(\d{2})", t)
+            if not m:
+                return None
+            dt = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+            if dt <= now:
+                dt += timedelta(days=1)
+    except ValueError:
+        return None
+    return dt.timestamp() if dt > now else None
+
+
+def fmt_ts(ts):
+    return datetime.fromtimestamp(ts, timezone(timedelta(minutes=tz_minutes()))).strftime("%m-%d %H:%M")
+
+
+def queue_list():
+    items = [(d.get("q_order", 0), k) for k, d in drafts.items()
+             if d.get("queued") and not d.get("published")]
+    return [k for _, k in sorted(items)]
+
+
+def upcoming(n):
+    now = now_local()
+    out, day = [], 0
+    while len(out) < n and day < 400:
+        for sl in slots():
+            h, mi = map(int, sl.split(":"))
+            t = (now + timedelta(days=day)).replace(hour=h, minute=mi, second=0, microsecond=0)
+            if t > now and len(out) < n:
+                out.append(t)
+        day += 1
+    return out
+
+
+def publish_draft(did):
+    """Publish a draft to the channel. Returns (ok, message)."""
+    d = drafts[did]
+    r, snote = deliver(did, CHANNEL)
+    if not r.get("ok"):
+        return False, "⚠️ " + err(r)
+    d["cmid"] = r["result"]["message_id"]
+    d["published"] = True
+    d["queued"] = False
+    d.pop("at", None)
+    save()
+    posts[str(d["cmid"])] = {"t": d.get("snip", f"پست #{did}"), "rx": []}
+    save_posts()
+    msg = "✅ در کانال منتشر شد"
+    if snote:
+        msg += "\n" + snote
+    emoji = settings.get("auto_reaction")
+    if emoji:
+        r2 = call("setMessageReaction", chat_id=CHANNEL, message_id=d["cmid"],
+                  reaction=[{"type": "emoji", "emoji": emoji}])
+        if not r2.get("ok"):
+            msg += "\n⚠️ ریکشن خودکار: " + err(r2)
+    return True, msg
+
+
+def notify_owner(text):
+    call("sendMessage", chat_id=OWNER, text=text)
+
+
+def run_scheduler():
+    now = now_local()
+    # 1) posts with an exact publish time
+    for did, d in list(drafts.items()):
+        at = d.get("at")
+        if at and not d.get("published") and time.time() >= at:
+            ok, msg = publish_draft(did)
+            if ok:
+                late = " (با تأخیر، چون بات خاموش بود)" if time.time() - at > 600 else ""
+                notify_owner(f"⏰ پست زمان‌بندی‌شده منتشر شد{late}\n{d.get('snip', '')}\n{post_link(d['cmid'])}")
+            else:
+                d.pop("at", None)
+                save()
+                notify_owner(f"⚠️ انتشار زمان‌بندی‌شده‌ی #{did} انجام نشد\n{msg}")
+    # 2) queue slots (e.g. 08:00 and 20:00)
+    last = settings.setdefault("last_slot", {})
+    today = now.strftime("%Y-%m-%d")
+    for sl in slots():
+        h, mi = map(int, sl.split(":"))
+        t = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+        if now < t or last.get(sl) == today:
+            continue
+        last[sl] = today
+        save_settings()
+        if now - t > timedelta(hours=3):
+            continue                      # bot was off for a long time: skip this slot
+        q = queue_list()
+        if not q:
+            notify_owner(f"⚠️ ساعت {sl}: صف انتشار خالیه و چیزی منتشر نشد.")
+            continue
+        did = q[0]
+        ok, msg = publish_draft(did)
+        if ok:
+            left = len(q) - 1
+            text = f"🗓 از صف منتشر شد ({sl})\n{drafts[did].get('snip', '')}\n{post_link(drafts[did]['cmid'])}\nباقی‌مونده توی صف: {left}"
+            if left == 0:
+                text += "\n⚠️ صف خالی شد."
+            notify_owner(text)
+        else:
+            drafts[did]["queued"] = False
+            save()
+            notify_owner(f"⚠️ انتشار از صف انجام نشد (#{did}) و از صف خارج شد\n{msg}")
+
+
+def u16(t):
+    return len(t.encode("utf-16-le")) // 2
+
+
+def sig_link():
+    return f"https://t.me/{CHANNEL[1:]}" if CHANNEL.startswith("@") else ""
+
+
+def sig_enabled(d=None):
+    if not settings.get("sig_on", True) or not sig_link():
+        return False
+    return not (d is not None and d.get("nosig"))
+
+
+def add_sig(text, ents, limit):
+    """Append a clickable signature at the end. Returns (text, entities) or None if too long."""
+    name = settings.get("sig_text", "omidaw")
+    prefix = (text + "\n\n") if text else ""
+    new = prefix + name
+    if u16(new) > limit:
+        return None
+    ents = list(ents) + [{"type": "text_link", "offset": u16(prefix),
+                          "length": u16(name), "url": sig_link()}]
+    return new, ents
+
+
+def has_link(ents):
+    return any(e.get("type") in ("url", "text_link") for e in ents)
+
+
+def deliver(did, chat):
+    """Send the draft to `chat` (preview or channel), with the signature. Returns (response, note)."""
+    d = drafts[did]
+    base = {"chat_id": chat}
     mk = build_markup(did)
     if mk["inline_keyboard"]:
-        args["reply_markup"] = mk
-    r = call("copyMessage", **args)
+        base["reply_markup"] = mk
+    if d.get("existing"):
+        return call("copyMessage", from_chat_id=CHANNEL, message_id=d["cmid"], **base), ""
+
+    def plain():
+        return call("copyMessage", from_chat_id=OWNER, message_id=d["mid"], **base)
+
+    if sig_enabled(d) and "is_text" in d:
+        ents = d.get("ents", [])
+        if d["is_text"]:
+            res = add_sig(d.get("text", ""), ents, 4096)
+            if not res:
+                return plain(), "⚠️ متن برای امضا زیادی طولانیه"
+            args = dict(base, text=res[0], entities=res[1])
+            if not has_link(ents):
+                args["link_preview_options"] = {"is_disabled": True}
+            r = call("sendMessage", **args)
+        else:
+            res = add_sig(d.get("text", ""), ents, 1024)
+            if not res:
+                return plain(), "⚠️ کپشن برای امضا زیادی طولانیه (حداکثر ۱۰۲۴ کاراکتر)"
+            r = call("copyMessage", from_chat_id=OWNER, message_id=d["mid"],
+                     caption=res[0], caption_entities=res[1], **base)
+        if r.get("ok"):
+            return r, ""
+        return plain(), "⚠️ امضا اعمال نشد: " + err(r)
+    return plain(), ""
+
+
+def send_preview(did):
+    d = drafts[did]
+    r, note = deliver(did, OWNER)
     if r.get("ok"):
         d["pv"] = r["result"]["message_id"]
         save()
+    r["_note"] = note
     return r
 
 
@@ -228,6 +474,31 @@ def handle_rx(rc):
 seen_groups = set()
 
 
+def apply_manual_sig(m):
+    """Add the signature to a post you made by hand (edits the channel post)."""
+    is_text = "text" in m
+    body = m.get("text") if is_text else (m.get("caption") or "")
+    ents = (m.get("entities") if is_text else m.get("caption_entities")) or []
+    if not is_text and not any(k in m for k in ("photo", "video", "audio", "document",
+                                                "animation", "voice")):
+        return
+    name = settings.get("sig_text", "omidaw")
+    if body.rstrip().endswith(name):
+        return
+    res = add_sig(body, ents, 4096 if is_text else 1024)
+    if not res:
+        return
+    args = dict(chat_id=m["chat"]["id"], message_id=m["message_id"])
+    if m.get("reply_markup"):
+        args["reply_markup"] = m["reply_markup"]
+    if is_text:
+        if not has_link(ents):
+            args["link_preview_options"] = {"is_disabled": True}
+        call("editMessageText", text=res[0], entities=res[1], **args)
+    else:
+        call("editMessageCaption", caption=res[0], caption_entities=res[1], **args)
+
+
 def handle_channel_post(m):
     """A post made directly in the channel (not through the panel)."""
     if not is_channel(m.get("chat", {})):
@@ -239,6 +510,8 @@ def handle_channel_post(m):
     if emoji:
         call("setMessageReaction", chat_id=m["chat"]["id"], message_id=m["message_id"],
              reaction=[{"type": "emoji", "emoji": emoji}])
+    if settings.get("sig_manual") and sig_enabled() and not m.get("media_group_id"):
+        apply_manual_sig(m)
     # ask the owner what to do with the new post (buttons / template / ignore)
     if not settings.get("ask_buttons", True) or m.get("reply_markup"):
         return
@@ -304,6 +577,7 @@ def screen_rx_list():
 def screen_main():
     return ("🎛 پنل مدیریت پست‌ها",
             kb([B("➕ پست جدید", "new")], [B("📚 پیش‌نویس‌ها", "list")],
+               [B("🗓 صف انتشار", "q")],
                [B("📊 آمار ریکشن پست‌ها", "rxl")],
                [B("⚙️ تنظیمات", "st")]))
 
@@ -320,6 +594,9 @@ def screen_settings():
             [B(f"📥 پرسیدن برای پست‌های جدید: {'روشن ✅' if ask else 'خاموش ⛔'}", "ak")]]
     if tpl:
         rows.append([B("🗑 حذف قالب پیش‌فرض", "tpd")])
+    rows.append([B(f"✍️ امضای خودکار: {'روشن ✅' if settings.get('sig_on', True) else 'خاموش ⛔'}", "sgs")])
+    rows.append([B(f"✏️ متن امضا: {settings.get('sig_text', 'omidaw')}", "sgt")])
+    rows.append([B(f"✍️ امضا روی پست‌های دستی: {'روشن ✅' if settings.get('sig_manual') else 'خاموش ⛔'}", "sgm")])
     rows.append([B("🏠 منو", "m")])
     return (f"⚡ ریکشن خودکار بات: {cur or 'خاموش'}\n"
             "بات روی همه‌ی پست‌های جدید کانال (چه با پنل، چه خودت دستی) این ریکشن رو می‌ذاره.\n\n"
@@ -328,7 +605,50 @@ def screen_settings():
             "(با چند دقیقه تأخیر، و فقط تعداد، نه اسم).\n\n"
             f"📥 پرسیدن برای پست‌های جدید: {'روشن' if ask else 'خاموش'}\n"
             "وقتی خودت توی کانال پست می‌ذاری، بات توی پیوی می‌پرسه دکمه بذاره یا نه.\n"
-            f"⚡ قالب پیش‌فرض: {(str(sum(len(r) for r in tpl)) + ' دکمه') if tpl else 'ندارد'}", kb(*rows))
+            f"⚡ قالب پیش‌فرض: {(str(sum(len(r) for r in tpl)) + ' دکمه') if tpl else 'ندارد'}\n\n"
+            f"✍️ امضا: زیر پست‌های پنل یه خط «{settings.get('sig_text', 'omidaw')}» "
+            "به‌صورت لینک کانال اضافه می‌شه.\n"
+            "برای پست‌های دستی خودت، بات باید متن پست رو ویرایش کنه و ممکنه "
+            "ایموجی پرمیوم کپشن به معمولی تبدیل بشه؛ برای همین پیش‌فرضش خاموشه.",
+            kb(*rows))
+
+
+def screen_queue(note=""):
+    now = now_local()
+    q = queue_list()
+    ups = upcoming(len(q))
+    lines = ["🗓 صف انتشار"]
+    if note:
+        lines.append(note)
+    lines.append(f"\n🕒 الان: {now.strftime('%Y-%m-%d %H:%M')} ({tz_label()})")
+    lines.append("⏰ ساعت‌های انتشار: " + " · ".join(slots()))
+    if q:
+        lines.append(f"\n📥 صف ({len(q)} پست):")
+    else:
+        lines.append("\n📥 صف خالیه. یه پست بساز و «📥 افزودن به صف» رو بزن.")
+    rows = []
+    for i, did in enumerate(q[:10]):
+        when = ups[i].strftime("%m-%d %H:%M") if i < len(ups) else ""
+        rows.append([B(f"{i + 1}. {drafts[did].get('snip', 'پست')[:22]} — {when}", f"o:{did}")])
+    if len(q) > 10:
+        lines.append(f"... و {len(q) - 10} پست دیگه توی صف")
+    sched = sorted((d["at"], k) for k, d in drafts.items() if d.get("at") and not d.get("published"))
+    if sched:
+        lines.append("\n⏰ زمان‌بندی دقیق:")
+        for at, k in sched:
+            lines.append(f"• #{k} {drafts[k].get('snip', '')[:25]} — {fmt_ts(at)}")
+    lines.append("\nبات باید توی این ساعت‌ها روشن باشه.")
+    rows += [[B("🚀 انتشار فوری اولی صف", "qn")],
+             [B("⏰ ساعت‌های انتشار", "qs"), B("🌍 منطقه‌ی زمانی", "qz")],
+             [B("🏠 منو", "m")]]
+    return "\n".join(lines), kb(*rows)
+
+
+def screen_tz():
+    return (f"🌍 منطقه‌ی زمانی فعلی: {tz_label()}\nالان: {now_local().strftime('%H:%M')}",
+            kb([B("🇮🇷 تهران (+3:30)", "tz:210"), B("🇹🇷 استانبول (+3:00)", "tz:180")],
+               [B("🌐 UTC", "tz:0"), B("✏️ دستی", "tzc")],
+               [B("🔙 بازگشت", "q")]))
 
 
 def screen_list():
@@ -336,7 +656,7 @@ def screen_list():
     for did in sorted(drafts, key=int, reverse=True)[:10]:
         d = drafts[did]
         n = sum(len(r) for r in d["rows"])
-        mark = "✅" if d.get("published") else "📝"
+        mark = "✅" if d.get("published") else ("📥" if d.get("queued") else ("⏰" if d.get("at") else "📝"))
         rows.append([B(f"{mark} #{did}  ({n} دکمه)", f"o:{did}")])
     rows.append([B("🏠 منو", "m")])
     return ("📚 پیش‌نویس‌ها" if drafts else "هنوز پیش‌نویسی نداری.", kb(*rows))
@@ -361,6 +681,10 @@ def screen_draft(did, note=""):
         for b in row:
             n += 1
     lines.append(f"\nتعداد دکمه‌ها: {n}")
+    if d.get("queued") and not d.get("published") and did in queue_list():
+        lines.append(f"📥 توی صف انتشار (جایگاه {queue_list().index(did) + 1})")
+    if d.get("at") and not d.get("published"):
+        lines.append(f"⏰ زمان‌بندی‌شده: {fmt_ts(d['at'])} ({tz_label()})")
     if rx_line(d):
         lines.append(rx_line(d) + "\n(ممکنه چند دقیقه تأخیر داشته باشه)")
     rows = [[B("➕ افزودن دکمه", f"add:{did}")]]
@@ -368,12 +692,23 @@ def screen_draft(did, note=""):
         rows.append([B("✏️ ویرایش دکمه‌ها", f"sel:{did}")])
     if n:
         rows.append([B("💾 ذخیره به‌عنوان قالب پیش‌فرض", f"tpl:{did}")])
+    if not d.get("existing"):
+        on = sig_enabled(d)
+        rows.append([B(f"✍️ امضا زیر پست: {'روشن ✅' if on else 'خاموش ⛔'}", f"sg:{did}")])
     if d.get("existing"):
         rows.append([B("✅ اعمال دکمه‌ها روی پست کانال", f"upd:{did}")])
     else:
         rows.append([B("🔄 تغییر محتوای پست", f"cont:{did}")])
         if d.get("published") and d.get("cmid"):
             rows.append([B("🔄 به‌روزرسانی دکمه‌ها در کانال", f"upd:{did}")])
+        if not d.get("published"):
+            if d.get("queued"):
+                rows.append([B("⬆️", f"qm:{did}:up"), B("⬇️", f"qm:{did}:down"),
+                             B("❌ خروج از صف", f"qr:{did}")])
+            elif d.get("at"):
+                rows.append([B("❌ لغو زمان‌بندی", f"atx:{did}")])
+            else:
+                rows.append([B("📥 افزودن به صف", f"qa:{did}"), B("⏰ زمان‌بندی دقیق", f"at:{did}")])
         rows.append([B("🚀 انتشار در کانال", f"pub:{did}")])
     last = [B("🏠 منو", "m")]
     if not d.get("published"):
@@ -490,6 +825,8 @@ def open_editor(did, note=""):
     r = send_preview(did)
     if not r.get("ok"):
         note = (note + "\n" if note else "") + "⚠️ " + err(r)
+    elif r.get("_note"):
+        note = (note + "\n" if note else "") + r["_note"]
     fresh_panel(screen_draft(did, note))
 
 
@@ -534,6 +871,9 @@ def handle_input(m):
         else:
             drafts[did]["mid"] = mid
             drafts[did]["snip"] = snippet(m)
+        drafts[did].update({"text": m.get("text") or m.get("caption") or "",
+                            "ents": m.get("entities") or m.get("caption_entities") or [],
+                            "is_text": "text" in m})
         save()
         state.clear()
         open_editor(did)
@@ -562,6 +902,46 @@ def handle_input(m):
         btn = {"text": state["label"], "kind": state["kind"], "value": text[:200] if state["kind"] == "pop" else text,
                "style": None, "emoji": None}
         finish_add(did, btn)
+
+    elif mode == "set_slots":
+        sl = parse_slots(text)
+        if not sl:
+            show(screen_prompt("⚠️ فرمت درست نیست. مثال: 08:00 20:00", "q"))
+            return
+        settings["slots"] = sl
+        save_settings()
+        mark_passed_slots()
+        state.clear()
+        show(screen_queue("✅ ساعت‌ها ذخیره شد"))
+
+    elif mode == "set_tz":
+        mins = parse_tz(text)
+        if mins is None:
+            show(screen_prompt("⚠️ فرمت درست نیست. مثال: +3:30 یا 3.5", "qz"))
+            return
+        settings["tz"] = mins
+        save_settings()
+        mark_passed_slots()
+        state.clear()
+        show(screen_tz())
+
+    elif mode == "set_at":
+        ts = parse_at(text)
+        if not ts:
+            show(screen_prompt("⚠️ فرمت درست نیست یا زمان گذشته. مثال: 21:30 یا 2026-12-25 21:30",
+                               f"cx:{did}"))
+            return
+        drafts[did]["at"] = ts
+        drafts[did]["queued"] = False
+        save()
+        state.clear()
+        show(screen_draft(did, "⏰ زمان‌بندی شد"))
+
+    elif mode == "set_sig":
+        settings["sig_text"] = text[:60]
+        save_settings()
+        state.clear()
+        show(screen_settings())
 
     elif mode == "edit_label":
         b = find(did, state["bid"])
@@ -697,6 +1077,58 @@ def handle_callback(cq):
     bid = p[2] if len(p) > 2 else None
     alert = None
 
+    if cmd == "q":
+        show(screen_queue())
+        call("answerCallbackQuery", callback_query_id=qid)
+        return
+    if cmd == "qn":
+        q = queue_list()
+        if not q:
+            call("answerCallbackQuery", callback_query_id=qid, text="صف خالیه", show_alert=True)
+            return
+        ok, msg = publish_draft(q[0])
+        show(screen_queue("✅ اولی صف منتشر شد" if ok else msg))
+        call("answerCallbackQuery", callback_query_id=qid, text=msg[:200])
+        return
+    if cmd == "qs":
+        state.update(mode="set_slots")
+        show(screen_prompt("ساعت‌های انتشار رو با فاصله بفرست (به وقت منطقه‌ی زمانی خودت).\n"
+                           "مثال: 08:00 20:00\nحداکثر ۸ ساعت.", "q"))
+        call("answerCallbackQuery", callback_query_id=qid)
+        return
+    if cmd == "qz":
+        show(screen_tz())
+        call("answerCallbackQuery", callback_query_id=qid)
+        return
+    if cmd == "tz":
+        settings["tz"] = int(did)
+        save_settings()
+        mark_passed_slots()
+        show(screen_tz())
+        call("answerCallbackQuery", callback_query_id=qid, text="✅ ذخیره شد")
+        return
+    if cmd == "tzc":
+        state.update(mode="set_tz")
+        show(screen_prompt("اختلاف با UTC رو بفرست، مثلاً +3:30 یا 3.5 یا -5", "qz"))
+        call("answerCallbackQuery", callback_query_id=qid)
+        return
+    if cmd == "sgs":
+        settings["sig_on"] = not settings.get("sig_on", True)
+        save_settings()
+        show(screen_settings())
+        call("answerCallbackQuery", callback_query_id=qid)
+        return
+    if cmd == "sgm":
+        settings["sig_manual"] = not settings.get("sig_manual", False)
+        save_settings()
+        show(screen_settings())
+        call("answerCallbackQuery", callback_query_id=qid)
+        return
+    if cmd == "sgt":
+        state.update(mode="set_sig")
+        show(screen_prompt("متن امضا رو بفرست (مثلاً omidaw). به‌صورت لینک کانال زیر پست‌ها میاد:", "st"))
+        call("answerCallbackQuery", callback_query_id=qid)
+        return
     if cmd == "ak":
         settings["ask_buttons"] = not settings.get("ask_buttons", True)
         save_settings()
@@ -809,28 +1241,45 @@ def handle_callback(cq):
         save()
         show(screen_draft(did, refresh_preview(did) or "🗑 دکمه حذف شد"))
     elif cmd == "pub":
-        d = drafts[did]
-        args = dict(chat_id=CHANNEL, from_chat_id=OWNER, message_id=d["mid"])
-        mk = build_markup(did)
-        if mk["inline_keyboard"]:
-            args["reply_markup"] = mk
-        r = call("copyMessage", **args)
-        if r.get("ok"):
-            d["cmid"] = r["result"]["message_id"]
-            d["published"] = True
-            save()
-            posts[str(d["cmid"])] = {"t": d.get("snip", f"پست #{did}"), "rx": []}
-            save_posts()
-            alert = "✅ در کانال منتشر شد"
-            emoji = settings.get("auto_reaction")
-            if emoji:
-                r2 = call("setMessageReaction", chat_id=CHANNEL, message_id=d["cmid"],
-                          reaction=[{"type": "emoji", "emoji": emoji}])
-                if not r2.get("ok"):
-                    alert += "\n⚠️ ریکشن خودکار: " + err(r2)
+        ok, alert = publish_draft(did)
+        alert = alert[:200]
+        if ok:
             show(screen_draft(did, "✅ منتشر شد"))
-        else:
-            alert = ("⚠️ " + err(r))[:200]
+    elif cmd == "qa":
+        d = drafts[did]
+        d["queued"] = True
+        d.pop("at", None)
+        d["q_order"] = max([x.get("q_order", 0) for x in drafts.values()] + [0]) + 1
+        save()
+        show(screen_draft(did, "✅ به صف اضافه شد"))
+    elif cmd == "qr":
+        drafts[did]["queued"] = False
+        save()
+        show(screen_draft(did, "از صف خارج شد"))
+    elif cmd == "qm":
+        q = queue_list()
+        if did in q:
+            i = q.index(did)
+            j = i - 1 if bid == "up" else i + 1
+            if 0 <= j < len(q):
+                a_, b_ = drafts[q[i]], drafts[q[j]]
+                a_["q_order"], b_["q_order"] = b_.get("q_order", 0), a_.get("q_order", 0)
+                if a_["q_order"] == b_["q_order"]:
+                    a_["q_order"] += 1 if bid == "down" else -1
+                save()
+        show(screen_draft(did))
+    elif cmd == "at":
+        state.update(mode="set_at", did=did)
+        show(screen_prompt(f"زمان انتشار رو بفرست ({tz_label()}، الان {now_local().strftime('%H:%M')}):\n"
+                           "• فقط ساعت: 21:30\n• تاریخ و ساعت میلادی: 2026-12-25 21:30", f"cx:{did}"))
+    elif cmd == "atx":
+        drafts[did].pop("at", None)
+        save()
+        show(screen_draft(did, "زمان‌بندی لغو شد"))
+    elif cmd == "sg":
+        drafts[did]["nosig"] = not drafts[did].get("nosig", False)
+        save()
+        open_editor(did)
     elif cmd == "tpl":
         tpl = []
         for row in drafts[did]["rows"]:
@@ -866,10 +1315,18 @@ PENDING = {}
 
 
 def main():
+    if TOKEN == "PUT_YOUR_TOKEN_HERE":
+        print("ERROR: bot token is not set. Set the BOT_TOKEN environment variable "
+              "on your host, or edit TOKEN at the top of bot.py.")
+        return
     offset = 0
     print("Bot is running... (press Ctrl+C to stop)")
     while True:
-        res = call("getUpdates", offset=offset, timeout=60,
+        try:
+            run_scheduler()
+        except Exception as e:
+            print("Scheduler error:", repr(e))
+        res = call("getUpdates", offset=offset, timeout=20,
                    allowed_updates=["message", "callback_query", "channel_post",
                                     "message_reaction_count"])
         if not res.get("ok"):
