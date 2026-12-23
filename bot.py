@@ -19,9 +19,6 @@ def env(*names, default=""):
 # (BOT_TOKEN / OWNER_ID / CHANNEL); otherwise edit the defaults here.
 TOKEN = env(
     "TELEGRAM_BOT_TOKEN",
-    "BOT_TOKEN",
-    "TOKEN",
-    "TELEGRAM_TOKEN",
     default="8283522134:AAEYcjE34vQzj3hK_RVQVMG9VV9bafWA3fE"
 )
 OWNER = int(env("OWNER_ID", "OWNER", default="1360855756"))
