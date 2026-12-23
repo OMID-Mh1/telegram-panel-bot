@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 import urllib.request
@@ -17,28 +18,166 @@ def env(*names, default=""):
 
 # Values come from the host's Environment Variables if they exist
 # (BOT_TOKEN / OWNER_ID / CHANNEL); otherwise edit the defaults here.
-TOKEN = env(
-    "TELEGRAM_BOT_TOKEN",
-    default="8283522134:AAEYcjE34vQzj3hK_RVQVMG9VV9bafWA3fE"
-)
+TOKEN = env("BOT_TOKEN", "TOKEN", "TELEGRAM_TOKEN", default="8283522134:AAEYcjE34vQzj3hK_RVQVMG9VV9bafWA3fE")
 OWNER = int(env("OWNER_ID", "OWNER", default="1360855756"))
 CHANNEL = env("CHANNEL", default="@omidaw")
 # Proxy (only if Telegram is blocked and your VPN is a proxy-type app).
 # Leave empty "" if your VPN works for the whole system.
-# Example: PROXY = "http://127.0.0.1:10809"
-PROXY = ""
+# Example: PROXY=http://127.0.0.1:10809  (environment variable) or edit the default here.
+PROXY = env("PROXY", default="")
+# Folder for this bot's data files (the mother bot gives every child bot its own folder)
+DATA_DIR = env("DATA_DIR", default=os.path.dirname(os.path.abspath(__file__)))
+os.makedirs(DATA_DIR, exist_ok=True)
 # ======================
 
 API = f"https://api.telegram.org/bot{TOKEN}"
-DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel_drafts.json")
+DB = os.path.join(DATA_DIR, "panel_drafts.json")
 drafts = json.load(open(DB, encoding="utf-8")) if os.path.exists(DB) else {}
-SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel_settings.json")
-settings = json.load(open(SETTINGS, encoding="utf-8")) if os.path.exists(SETTINGS) else {}
-POSTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "channel_posts.json")
-posts = json.load(open(POSTS, encoding="utf-8")) if os.path.exists(POSTS) else {}
+SETTINGS = os.path.join(DATA_DIR, "panel_settings.json")
+settings_owner = json.load(open(SETTINGS, encoding="utf-8")) if os.path.exists(SETTINGS) else {}
+POSTS = os.path.join(DATA_DIR, "channel_posts.json")
+posts_owner = json.load(open(POSTS, encoding="utf-8")) if os.path.exists(POSTS) else {}
 AR_CHOICES = ["👍", "🔥", "🎉", "💯", "😍", "🤩", "👏", "🏆"]
-state = {}            # current text-input step of the owner
-ui = {"panel": None}  # message id of the control panel
+ADMINS = os.path.join(DATA_DIR, "panel_admins.json")
+USERS = json.load(open(ADMINS, encoding="utf-8")) if os.path.exists(ADMINS) else {}
+
+# ---- who is acting? The owner, or an approved admin (each has own settings/posts/state)
+CTX = {"uid": OWNER}
+states = {}
+uis = {}
+
+
+def acting():
+    return CTX["uid"]
+
+
+def is_owner():
+    return CTX["uid"] == OWNER
+
+
+class ctx:
+    """with ctx(user_id): everything inside runs on behalf of that user."""
+
+    def __init__(self, uid):
+        self.uid = uid
+
+    def __enter__(self):
+        self.prev = CTX["uid"]
+        CTX["uid"] = self.uid
+
+    def __exit__(self, *a):
+        CTX["uid"] = self.prev
+
+
+class Proxy:
+    """dict-like object that always points at the acting user's own data."""
+
+    def __init__(self, getter):
+        self._g = getter
+
+    def get(self, k, d=None):
+        return self._g().get(k, d)
+
+    def __getitem__(self, k):
+        return self._g()[k]
+
+    def __setitem__(self, k, v):
+        self._g()[k] = v
+
+    def __delitem__(self, k):
+        del self._g()[k]
+
+    def __contains__(self, k):
+        return k in self._g()
+
+    def __iter__(self):
+        return iter(self._g())
+
+    def __len__(self):
+        return len(self._g())
+
+    def keys(self):
+        return self._g().keys()
+
+    def values(self):
+        return self._g().values()
+
+    def items(self):
+        return self._g().items()
+
+    def pop(self, *a):
+        return self._g().pop(*a)
+
+    def setdefault(self, k, d=None):
+        return self._g().setdefault(k, d)
+
+    def update(self, *a, **kw):
+        return self._g().update(*a, **kw)
+
+    def clear(self):
+        return self._g().clear()
+
+
+def _rec():
+    return USERS.setdefault(str(acting()), {})
+
+
+settings = Proxy(lambda: settings_owner if is_owner() else _rec().setdefault("settings", {}))
+posts = Proxy(lambda: posts_owner if is_owner() else _rec().setdefault("posts", {}))
+state = Proxy(lambda: states.setdefault(acting(), {}))
+ui = Proxy(lambda: uis.setdefault(acting(), {"panel": None}))
+
+
+def chan():
+    """The channel of the acting user."""
+    return CHANNEL if is_owner() else str(_rec().get("channel", ""))
+
+
+def dchat(d):
+    """Chat (user) a draft belongs to."""
+    return d.get("owner", OWNER)
+
+
+def def_sig():
+    c = chan()
+    return c[1:] if c.startswith("@") else "channel"
+
+
+PERMS = [("post", "📝 ساخت و انتشار پست"), ("buttons", "🔘 دکمه‌ها (لینک و پاپ‌آپ)"),
+         ("vote", "👍 دکمه‌ی لایک/رأی"), ("sig", "✍️ امضا"), ("sched", "⏰ صف و زمان‌بندی"),
+         ("manual", "📥 دکمه روی پست‌های دستی کانال"), ("stats", "📊 آمار ریکشن"),
+         ("settings", "⚙️ تنظیمات شخصی")]
+DEFAULT_PERMS = {"post": True, "buttons": True, "vote": True, "sig": True, "stats": True,
+                 "sched": False, "manual": False, "settings": False}
+
+
+def can(perm):
+    if is_owner():
+        return True
+    r = USERS.get(str(acting()), {})
+    if r.get("status") != "active":
+        return False
+    if perm == "btn":
+        return can("buttons") or can("vote")
+    return bool(r.get("perms", {}).get(perm))
+
+
+def is_active_admin(uid):
+    return USERS.get(str(uid), {}).get("status") == "active"
+
+
+def active_users():
+    return [OWNER] + [int(u) for u, r in USERS.items() if r.get("status") == "active"]
+
+
+def log_act(text):
+    """Activity log of an admin (the owner can read it)."""
+    if is_owner():
+        return
+    r = _rec()
+    r.setdefault("log", []).append([time.time(), text])
+    del r["log"][:-200]
+    save_users()
 
 COLORS = {"primary": "🔵 آبی", "success": "🟢 سبز", "danger": "🔴 قرمز", "none": "⚪ بدون رنگ"}
 
@@ -56,16 +195,27 @@ else:
     opener = urllib.request.build_opener()   # uses the Windows system proxy if one is set
 
 
+def save_users():
+    with open(ADMINS, "w", encoding="utf-8") as f:
+        json.dump(USERS, f, ensure_ascii=False)
+
+
 def save_settings():
-    with open(SETTINGS, "w", encoding="utf-8") as f:
-        json.dump(settings, f, ensure_ascii=False)
+    if is_owner():
+        with open(SETTINGS, "w", encoding="utf-8") as f:
+            json.dump(settings_owner, f, ensure_ascii=False)
+    else:
+        save_users()
 
 
 def save_posts():
     for k in sorted(posts, key=int)[:-300]:   # keep only the last 300 posts
         del posts[k]
-    with open(POSTS, "w", encoding="utf-8") as f:
-        json.dump(posts, f, ensure_ascii=False)
+    if is_owner():
+        with open(POSTS, "w", encoding="utf-8") as f:
+            json.dump(posts_owner, f, ensure_ascii=False)
+    else:
+        save_users()
 
 
 def snippet(m):
@@ -83,12 +233,15 @@ def snippet(m):
 
 
 def post_link(mid):
-    if CHANNEL.startswith("@"):
-        return f"https://t.me/{CHANNEL[1:]}/{mid}"
+    if chan().startswith("@"):
+        return f"https://t.me/{chan()[1:]}/{mid}"
     return ""
 
 
 def call(method, **data):
+    for k in ("chat_id", "from_chat_id"):
+        if isinstance(data.get(k), str) and re.fullmatch(r"-?\d+", data[k]):
+            data[k] = int(data[k])
     req = urllib.request.Request(
         f"{API}/{method}",
         data=json.dumps(data).encode("utf-8"),
@@ -239,7 +392,7 @@ def fmt_ts(ts):
 
 def queue_list():
     items = [(d.get("q_order", 0), k) for k, d in drafts.items()
-             if d.get("queued") and not d.get("published")]
+             if d.get("queued") and not d.get("published") and dchat(d) == acting()]
     return [k for _, k in sorted(items)]
 
 
@@ -259,10 +412,11 @@ def upcoming(n):
 def publish_draft(did):
     """Publish a draft to the channel. Returns (ok, message)."""
     d = drafts[did]
-    r, snote = deliver(did, CHANNEL)
+    r, snote = deliver(did, chan())
     if not r.get("ok"):
         return False, "⚠️ " + err(r)
     d["cmid"] = r["result"]["message_id"]
+    d["chan"] = chan()
     d["published"] = True
     d["queued"] = False
     d.pop("at", None)
@@ -274,15 +428,19 @@ def publish_draft(did):
         msg += "\n" + snote
     emoji = settings.get("auto_reaction")
     if emoji:
-        r2 = call("setMessageReaction", chat_id=CHANNEL, message_id=d["cmid"],
+        r2 = call("setMessageReaction", chat_id=chan(), message_id=d["cmid"],
                   reaction=[{"type": "emoji", "emoji": emoji}])
         if not r2.get("ok"):
             msg += "\n⚠️ ریکشن خودکار: " + err(r2)
+    log_act(f"منتشر شد #{did}: {d.get('snip', '')}")
+    if not is_owner() and settings_owner.get("notify_admin_pub", True):
+        call("sendMessage", chat_id=OWNER,
+             text=f"📣 {_rec().get('name', 'ادمین')} یه پست منتشر کرد\n{d.get('snip', '')}\n{post_link(d['cmid'])}")
     return True, msg
 
 
 def notify_owner(text):
-    call("sendMessage", chat_id=OWNER, text=text)
+    call("sendMessage", chat_id=acting(), text=text)
 
 
 def run_scheduler():
@@ -290,7 +448,7 @@ def run_scheduler():
     # 1) posts with an exact publish time
     for did, d in list(drafts.items()):
         at = d.get("at")
-        if at and not d.get("published") and time.time() >= at:
+        if at and not d.get("published") and dchat(d) == acting() and time.time() >= at:
             ok, msg = publish_draft(did)
             if ok:
                 late = " (با تأخیر، چون بات خاموش بود)" if time.time() - at > 600 else ""
@@ -334,12 +492,12 @@ def u16(t):
 
 
 def sig_link():
-    return f"https://t.me/{CHANNEL[1:]}" if CHANNEL.startswith("@") else ""
+    return f"https://t.me/{chan()[1:]}" if chan().startswith("@") else ""
 
 
 def sig_cfg(d=None):
     """Signature settings: global defaults, overridden per post."""
-    cfg = {"on": settings.get("sig_on", True), "text": settings.get("sig_text", "omidaw"),
+    cfg = {"on": settings.get("sig_on", True), "text": settings.get("sig_text", def_sig()),
            "emojis": settings.get("sig_emojis", ""), "link": settings.get("sig_link", True),
            "pos": settings.get("sig_pos", "bottom")}
     if d is not None:
@@ -415,10 +573,10 @@ def deliver(did, chat):
     if mk["inline_keyboard"]:
         base["reply_markup"] = mk
     if d.get("existing"):
-        return call("copyMessage", from_chat_id=CHANNEL, message_id=d["cmid"], **base), ""
+        return call("copyMessage", from_chat_id=d.get("chan") or chan(), message_id=d["cmid"], **base), ""
 
     def plain():
-        return call("copyMessage", from_chat_id=OWNER, message_id=d["mid"], **base)
+        return call("copyMessage", from_chat_id=dchat(d), message_id=d["mid"], **base)
 
     comp = compose(d)
     if comp["mode"] == "text":
@@ -427,7 +585,7 @@ def deliver(did, chat):
             args["link_preview_options"] = {"is_disabled": True}
         r = call("sendMessage", **args)
     elif comp["mode"] == "caption":
-        r = call("copyMessage", from_chat_id=OWNER, message_id=d["mid"],
+        r = call("copyMessage", from_chat_id=dchat(d), message_id=d["mid"],
                  caption=comp["text"], caption_entities=comp["ents"], **base)
     else:
         return plain(), comp["note"]
@@ -446,13 +604,13 @@ def refresh_preview_full(did):
     comp = compose(d)
     mk = build_markup(did)
     if d["is_text"]:
-        args = dict(chat_id=OWNER, message_id=d["pv"], text=comp["text"],
+        args = dict(chat_id=acting(), message_id=d["pv"], text=comp["text"],
                     entities=comp["ents"], reply_markup=mk)
         if comp["mode"] == "text" and comp["no_preview"]:
             args["link_preview_options"] = {"is_disabled": True}
         r = call("editMessageText", **args)
     else:
-        r = call("editMessageCaption", chat_id=OWNER, message_id=d["pv"], caption=comp["text"],
+        r = call("editMessageCaption", chat_id=acting(), message_id=d["pv"], caption=comp["text"],
                  caption_entities=comp["ents"], reply_markup=mk)
     if r.get("ok") or "not modified" in err(r):
         return comp["note"]
@@ -461,7 +619,7 @@ def refresh_preview_full(did):
 
 def send_preview(did):
     d = drafts[did]
-    r, note = deliver(did, OWNER)
+    r, note = deliver(did, acting())
     if r.get("ok"):
         d["pv"] = r["result"]["message_id"]
         save()
@@ -474,7 +632,7 @@ def refresh_preview(did):
     d = drafts[did]
     if not d.get("pv"):
         return ""
-    r = call("editMessageReplyMarkup", chat_id=OWNER, message_id=d["pv"],
+    r = call("editMessageReplyMarkup", chat_id=acting(), message_id=d["pv"],
              reply_markup=build_markup(did))
     if r.get("ok") or "not modified" in err(r):
         return ""
@@ -485,7 +643,7 @@ def push_markups(did):
     """Update the buttons on the preview and on the channel post (used for live vote counts)."""
     d = drafts[did]
     mk = build_markup(did)
-    for chat, mid in ((OWNER, d.get("pv")), (CHANNEL, d.get("cmid"))):
+    for chat, mid in ((dchat(d), d.get("pv")), (d.get("chan") or chan(), d.get("cmid"))):
         if mid:
             call("editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup=mk)
 
@@ -501,9 +659,21 @@ def rx_line(d):
 
 
 def is_channel(chat):
-    if CHANNEL.startswith("@"):
-        return chat.get("username", "").lower() == CHANNEL[1:].lower()
-    return str(chat.get("id")) == str(CHANNEL)
+    c = chan()
+    if not c:
+        return False
+    if c.startswith("@"):
+        return chat.get("username", "").lower() == c[1:].lower()
+    return str(chat.get("id")) == str(c)
+
+
+def user_for_chat(chat):
+    """Which user (owner or admin) does this channel belong to?"""
+    for uid in active_users():
+        with ctx(uid):
+            if is_channel(chat):
+                return uid
+    return None
 
 
 def handle_rx(rc):
@@ -528,7 +698,7 @@ def handle_rx(rc):
     p["rx"] = new
     save_posts()
     for d in drafts.values():
-        if str(d.get("cmid")) == mid:
+        if str(d.get("cmid")) == mid and dchat(d) == acting():
             d["rx"] = new
             save()
     if changes and settings.get("notify", True):
@@ -536,7 +706,7 @@ def handle_rx(rc):
         text = f"🔔 ریکشن جدید\n{p['t']}\n\n{' · '.join(changes)}\nمجموع: {total}"
         if post_link(mid):
             text += "\n" + post_link(mid)
-        call("sendMessage", chat_id=OWNER, text=text, disable_notification=False)
+        call("sendMessage", chat_id=acting(), text=text, disable_notification=False)
 
 
 seen_groups = set()
@@ -580,8 +750,8 @@ def handle_channel_post(m):
              reaction=[{"type": "emoji", "emoji": emoji}])
     if settings.get("sig_manual") and sig_enabled() and not m.get("media_group_id"):
         apply_manual_sig(m)
-    # ask the owner what to do with the new post (buttons / template / ignore)
-    if not settings.get("ask_buttons", True) or m.get("reply_markup"):
+    # ask the user what to do with the new post (buttons / template / ignore)
+    if not can("manual") or not settings.get("ask_buttons", True) or m.get("reply_markup"):
         return
     gid = m.get("media_group_id")
     if gid:
@@ -597,16 +767,17 @@ def handle_channel_post(m):
         text += "\n" + post_link(mid)
     if gid:
         text += "\n(آلبوم: دکمه فقط روی همین یه پیام از آلبوم می‌شینه)"
-    call("sendMessage", chat_id=OWNER, text=text, reply_markup=kb(*rows))
+    call("sendMessage", chat_id=acting(), text=text, reply_markup=kb(*rows))
 
 
 def existing_draft(mid):
     """Draft attached to a post that already exists in the channel."""
     for k, d in drafts.items():
-        if d.get("existing") and d.get("cmid") == int(mid):
+        if d.get("existing") and d.get("cmid") == int(mid) and dchat(d) == acting():
             return k
     did = str(max([int(k) for k in drafts] + [0]) + 1)
     drafts[did] = {"mid": None, "existing": True, "cmid": int(mid), "rows": [],
+                   "owner": acting(), "chan": chan(),
                    "next_bid": 1, "pv": None, "published": False,
                    "snip": posts.get(str(mid), {}).get("t", "پست")}
     save()
@@ -643,11 +814,26 @@ def screen_rx_list():
 
 # ---------------------------------------------------------------- screens
 def screen_main():
-    return ("🎛 پنل مدیریت پست‌ها",
-            kb([B("➕ پست جدید", "new")], [B("📚 پیش‌نویس‌ها", "list")],
-               [B("🗓 صف انتشار", "q")],
-               [B("📊 آمار ریکشن پست‌ها", "rxl")],
-               [B("⚙️ تنظیمات", "st")]))
+    rows = []
+    if can("post"):
+        rows.append([B("➕ پست جدید", "new")])
+        rows.append([B("📚 پیش‌نویس‌ها", "list")])
+    if can("sched"):
+        rows.append([B("🗓 صف انتشار", "q")])
+    if can("stats"):
+        rows.append([B("📊 آمار ریکشن پست‌ها", "rxl")])
+    if can("settings"):
+        rows.append([B("⚙️ تنظیمات", "st")])
+    text = "🎛 پنل مدیریت پست‌ها"
+    if is_owner():
+        n = sum(1 for r in USERS.values() if r.get("status") == "pending")
+        act = sum(1 for r in USERS.values() if r.get("status") == "active")
+        rows.append([B(f"👥 ادمین‌ها ({act})" + (f" · {n} درخواست" if n else ""), "am")])
+    else:
+        text += f"\n📣 کانال: {chan()}"
+        if not rows:
+            text += "\n\nفعلاً دسترسی‌ای بهت داده نشده؛ با صاحب بات صحبت کن."
+    return text, kb(*rows)
 
 
 def screen_settings():
@@ -673,7 +859,7 @@ def screen_settings():
             f"📥 پرسیدن برای پست‌های جدید: {'روشن' if ask else 'خاموش'}\n"
             "وقتی خودت توی کانال پست می‌ذاری، بات توی پیوی می‌پرسه دکمه بذاره یا نه.\n"
             f"⚡ قالب پیش‌فرض: {(str(sum(len(r) for r in tpl)) + ' دکمه') if tpl else 'ندارد'}\n\n"
-            f"✍️ امضا: زیر پست‌های پنل یه خط «{settings.get('sig_text', 'omidaw')}» "
+            f"✍️ امضا: زیر پست‌های پنل یه خط «{settings.get('sig_text', def_sig())}» "
             "به‌صورت لینک کانال اضافه می‌شه.\n"
             "برای پست‌های دستی خودت، بات باید متن پست رو ویرایش کنه و ممکنه "
             "ایموجی پرمیوم کپشن به معمولی تبدیل بشه؛ برای همین پیش‌فرضش خاموشه.",
@@ -699,7 +885,8 @@ def screen_queue(note=""):
         rows.append([B(f"{i + 1}. {drafts[did].get('snip', 'پست')[:22]} — {when}", f"o:{did}")])
     if len(q) > 10:
         lines.append(f"... و {len(q) - 10} پست دیگه توی صف")
-    sched = sorted((d["at"], k) for k, d in drafts.items() if d.get("at") and not d.get("published"))
+    sched = sorted((d["at"], k) for k, d in drafts.items()
+                   if d.get("at") and not d.get("published") and dchat(d) == acting())
     if sched:
         lines.append("\n⏰ زمان‌بندی دقیق:")
         for at, k in sched:
@@ -720,13 +907,14 @@ def screen_tz():
 
 def screen_list():
     rows = []
-    for did in sorted(drafts, key=int, reverse=True)[:10]:
+    mine = {k: x for k, x in drafts.items() if dchat(x) == acting()}
+    for did in sorted(mine, key=int, reverse=True)[:10]:
         d = drafts[did]
         n = sum(len(r) for r in d["rows"])
         mark = "✅" if d.get("published") else ("📥" if d.get("queued") else ("⏰" if d.get("at") else "📝"))
         rows.append([B(f"{mark} #{did}  ({n} دکمه)", f"o:{did}")])
     rows.append([B("🏠 منو", "m")])
-    return ("📚 پیش‌نویس‌ها" if drafts else "هنوز پیش‌نویسی نداری.", kb(*rows))
+    return ("📚 پیش‌نویس‌ها" if mine else "هنوز پیش‌نویسی نداری.", kb(*rows))
 
 
 def screen_prompt(text, cancel):
@@ -772,12 +960,19 @@ def screen_draft(did, note=""):
     if rx_line(d):
         lines.append(rx_line(d) + "\n(ممکنه چند دقیقه تأخیر داشته باشه)")
     if d.get("existing"):
-        rows = [[B(f"🔘 دکمه‌ها ({n})", f"bt:{did}")],
-                [B("✅ اعمال دکمه‌ها روی پست کانال", f"upd:{did}")]]
+        rows = []
+        if can("btn"):
+            rows.append([B(f"🔘 دکمه‌ها ({n})", f"bt:{did}")])
+        rows.append([B("✅ اعمال دکمه‌ها روی پست کانال", f"upd:{did}")])
     else:
-        rows = [[B(f"🔘 دکمه‌ها ({n})", f"bt:{did}"), B("✍️ امضا", f"sx:{did}")]]
+        first = []
+        if can("btn"):
+            first.append(B(f"🔘 دکمه‌ها ({n})", f"bt:{did}"))
+        if can("sig"):
+            first.append(B("✍️ امضا", f"sx:{did}"))
+        rows = [first] if first else []
         second = []
-        if not d.get("published"):
+        if not d.get("published") and can("sched"):
             second.append(B("⏰ صف و زمان‌بندی", f"sc:{did}"))
         second.append(B("🔄 تغییر محتوا", f"cont:{did}"))
         rows.append(second)
@@ -870,9 +1065,10 @@ def screen_sched(did, note=""):
 
 def screen_kind(did):
     return ("نوع دکمه چیه؟",
-            kb([B("🔗 لینک", f"k:{did}:url"), B("💬 پاپ‌آپ (نمایش متن)", f"k:{did}:pop")],
-               [B("👍 لایک / رأی (با شمارنده)", f"k:{did}:vote")],
-               [B("❌ لغو", f"bt:{did}")]))
+            kb(*(([[B("🔗 لینک", f"k:{did}:url"), B("💬 پاپ‌آپ (نمایش متن)", f"k:{did}:pop")]]
+                  if can("buttons") else [])
+                 + ([[B("👍 لایک / رأی (با شمارنده)", f"k:{did}:vote")]] if can("vote") else [])
+                 + [[B("❌ لغو", f"bt:{did}")]])))
 
 
 def screen_pos(did):
@@ -951,11 +1147,11 @@ def show(screen, mid=None):
     text, markup = screen
     mid = mid or ui["panel"]
     if mid:
-        r = call("editMessageText", chat_id=OWNER, message_id=mid, text=text, reply_markup=markup)
+        r = call("editMessageText", chat_id=acting(), message_id=mid, text=text, reply_markup=markup)
         if r.get("ok") or "not modified" in err(r):
             ui["panel"] = mid
             return
-    r = call("sendMessage", chat_id=OWNER, text=text, reply_markup=markup)
+    r = call("sendMessage", chat_id=acting(), text=text, reply_markup=markup)
     if r.get("ok"):
         ui["panel"] = r["result"]["message_id"]
 
@@ -963,7 +1159,7 @@ def show(screen, mid=None):
 def fresh_panel(screen):
     """Delete the old panel and send a new one at the bottom of the chat."""
     if ui["panel"]:
-        call("deleteMessage", chat_id=OWNER, message_id=ui["panel"])
+        call("deleteMessage", chat_id=acting(), message_id=ui["panel"])
         ui["panel"] = None
     show(screen)
 
@@ -971,7 +1167,7 @@ def fresh_panel(screen):
 def open_editor(did, note=""):
     d = drafts[did]
     if d.get("pv"):
-        call("deleteMessage", chat_id=OWNER, message_id=d["pv"])
+        call("deleteMessage", chat_id=acting(), message_id=d["pv"])
         d["pv"] = None
     r = send_preview(did)
     if not r.get("ok"):
@@ -1018,7 +1214,9 @@ def handle_input(m):
         if mode == "content_new":
             did = str(max([int(k) for k in drafts] + [0]) + 1)
             drafts[did] = {"mid": mid, "rows": [], "next_bid": 1, "pv": None,
-                           "cmid": None, "published": False, "snip": snippet(m)}
+                           "cmid": None, "published": False, "snip": snippet(m),
+                           "owner": acting()}
+            log_act(f"پست جدید #{did}: {snippet(m)}")
         else:
             drafts[did]["mid"] = mid
             drafts[did]["snip"] = snippet(m)
@@ -1033,7 +1231,7 @@ def handle_input(m):
     # all other modes need plain text; remove the user's message to keep chat clean
     if not text:
         return
-    call("deleteMessage", chat_id=OWNER, message_id=mid)
+    call("deleteMessage", chat_id=acting(), message_id=mid)
 
     if mode == "add_label" and state["kind"] == "vote":
         finish_add(did, {"text": text, "kind": "vote", "value": "", "style": None,
@@ -1098,6 +1296,7 @@ def handle_input(m):
         drafts[did]["queued"] = False
         save()
         state.clear()
+        log_act(f"زمان‌بندی #{did} برای {fmt_ts(ts)}")
         show(screen_sched(did, "⏰ زمان‌بندی شد"))
 
     elif mode == "set_sig":
@@ -1202,36 +1401,53 @@ def handle_callback(cq):
         call("answerCallbackQuery", callback_query_id=qid, **({"text": msg} if msg else {}))
         return
 
-    if cq["from"]["id"] != OWNER:
+    if cq["from"]["id"] != acting():
         call("answerCallbackQuery", callback_query_id=qid)
         return
 
     p0 = data.split(":")
+    if p0[0] in ("ep", "tp") and not can("manual"):
+        call("answerCallbackQuery", callback_query_id=qid, text="⛔ دسترسی این بخش رو نداری", show_alert=True)
+        return
     if p0[0] in ("ep", "tp", "ig"):
         note_mid = cq["message"]["message_id"]
         call("answerCallbackQuery", callback_query_id=qid) if p0[0] != "tp" else None
         if p0[0] == "ig":
-            call("deleteMessage", chat_id=OWNER, message_id=note_mid)
+            call("deleteMessage", chat_id=acting(), message_id=note_mid)
             return
         did0 = existing_draft(p0[1])
         if p0[0] == "ep":
             state.clear()
-            call("deleteMessage", chat_id=OWNER, message_id=note_mid)
+            call("deleteMessage", chat_id=acting(), message_id=note_mid)
             open_editor(did0)
             return
         # tp: apply the saved template right away
         apply_template(did0)
-        r = call("editMessageReplyMarkup", chat_id=CHANNEL, message_id=drafts[did0]["cmid"],
+        r = call("editMessageReplyMarkup", chat_id=chan(), message_id=drafts[did0]["cmid"],
                  reply_markup=build_markup(did0))
         if r.get("ok") or "not modified" in err(r):
             drafts[did0]["published"] = True
             save()
             call("answerCallbackQuery", callback_query_id=qid, text="✅ قالب روی پست اعمال شد")
-            call("deleteMessage", chat_id=OWNER, message_id=note_mid)
+            call("deleteMessage", chat_id=acting(), message_id=note_mid)
         else:
             call("answerCallbackQuery", callback_query_id=qid, text=("⚠️ " + err(r))[:200], show_alert=True)
         return
 
+    if p0[0] in ADMIN_CMDS:
+        if not is_owner():
+            call("answerCallbackQuery", callback_query_id=qid, text="⛔ فقط صاحب بات", show_alert=True)
+            return
+        handle_admin_cb(cq, p0)
+        return
+    need = perm_needed(p0)
+    if need and not can(need):
+        call("answerCallbackQuery", callback_query_id=qid, text="⛔ دسترسی این بخش رو نداری", show_alert=True)
+        return
+
+    if ui.get("view"):
+        call("deleteMessage", chat_id=acting(), message_id=ui["view"])
+        ui["view"] = None
     ui["panel"] = cq["message"]["message_id"]
     state.clear()
     p = data.split(":")
@@ -1242,7 +1458,7 @@ def handle_callback(cq):
 
     if cmd.startswith("sx"):
         scope = did
-        if scope != "g" and scope not in drafts:
+        if scope != "g" and (scope not in drafts or dchat(drafts[scope]) != acting()):
             show(screen_main())
             call("answerCallbackQuery", callback_query_id=qid)
             return
@@ -1266,7 +1482,7 @@ def handle_callback(cq):
             note = "✅ به‌عنوان پیش‌فرض همه‌ی پست‌ها ذخیره شد"
         elif cmd in ("sxt", "sxe"):
             state.update(mode="psig_text" if cmd == "sxt" else "psig_emoji", did=scope)
-            prompt = ("متن امضا رو بفرست (مثلاً omidaw):" if cmd == "sxt" else
+            prompt = (f"متن امضا رو بفرست (مثلاً {def_sig()}):" if cmd == "sxt" else
                       "ایموجی‌هایی که زیر امضا بیاد رو بفرست (مثلاً 🎧🔥):")
             show(screen_prompt(prompt, f"sx:{scope}"))
             call("answerCallbackQuery", callback_query_id=qid)
@@ -1326,7 +1542,7 @@ def handle_callback(cq):
         return
     if cmd == "sgt":
         state.update(mode="set_sig")
-        show(screen_prompt("متن امضا رو بفرست (مثلاً omidaw). به‌صورت لینک کانال زیر پست‌ها میاد:", "st"))
+        show(screen_prompt(f"متن امضا رو بفرست (مثلاً {def_sig()}). به‌صورت لینک کانال زیر پست‌ها میاد:", "st"))
         call("answerCallbackQuery", callback_query_id=qid)
         return
     if cmd == "ak":
@@ -1362,6 +1578,9 @@ def handle_callback(cq):
         call("answerCallbackQuery", callback_query_id=qid)
         return
 
+    if did is not None and did in drafts and dchat(drafts[did]) != acting():
+        call("answerCallbackQuery", callback_query_id=qid, text="⛔ این پست مال تو نیست", show_alert=True)
+        return
     if did is not None and did not in drafts:
         show(screen_main())
         call("answerCallbackQuery", callback_query_id=qid, text="این پیش‌نویس وجود نداره")
@@ -1462,6 +1681,7 @@ def handle_callback(cq):
         d.pop("at", None)
         d["q_order"] = max([x.get("q_order", 0) for x in drafts.values()] + [0]) + 1
         save()
+        log_act(f"افزودن به صف #{did}")
         show(screen_sched(did, "✅ به صف اضافه شد"))
     elif cmd == "qr":
         drafts[did]["queued"] = False
@@ -1500,10 +1720,11 @@ def handle_callback(cq):
         alert = "✅ قالب پیش‌فرض ذخیره شد"
     elif cmd == "upd":
         d = drafts[did]
-        r = call("editMessageReplyMarkup", chat_id=CHANNEL, message_id=d["cmid"],
+        r = call("editMessageReplyMarkup", chat_id=chan(), message_id=d["cmid"],
                  reply_markup=build_markup(did))
         if r.get("ok") or "not modified" in err(r):
             alert = "✅ دکمه‌های کانال به‌روز شد"
+            log_act(f"دکمه‌ها روی پست کانال اعمال شد (#{did})")
             d["published"] = True
             save()
             show(screen_draft(did, "✅ روی پست کانال اعمال شد"))
@@ -1514,12 +1735,532 @@ def handle_callback(cq):
               kb([B("✅ بله، حذف کن", f"rmy:{did}"), B("🔙 نه", f"cx:{did}")])))
     elif cmd == "rmy":
         d = drafts.pop(did)
+        log_act(f"حذف پیش‌نویس #{did}")
         if d.get("pv"):
-            call("deleteMessage", chat_id=OWNER, message_id=d["pv"])
+            call("deleteMessage", chat_id=acting(), message_id=d["pv"])
         save()
         show(screen_main())
 
     call("answerCallbackQuery", callback_query_id=qid, **({"text": alert, "show_alert": True} if alert else {}))
+
+
+# ================================================================ admins: requests, permissions, docs
+BOT = {"id": None, "username": ""}
+wiz = {}       # request wizard of people who are not admins yet
+gpanel = {}    # their panel message ids
+ADMIN_CMDS = ("am", "au", "ay", "an", "pe", "pm", "pa", "pd", "vw", "al", "bn", "ax", "axy", "ntp")
+GUEST_CMDS = ("gr", "gr1", "gc", "gw", "gi", "gv", "gh", "gp")
+STATUS_ICON = {"active": "🟢", "pending": "⏳", "approved": "✅", "banned": "🚫",
+               "rejected": "❌", "removed": "🗑"}
+FA_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
+
+PERM_OF = {}
+for _perm, _cmds in {
+    "post": "new cont pub rm rmy list",
+    "btn": "bt add sel b el ev ek ec c ee eem del tpl tpa bx pos upd",
+    "vote": "vl vr",
+    "sched": "sc qa qr qm at atx q qn qs qz tz tzc",
+    "stats": "rxl",
+    "settings": "st ar nt ak sgm sgs sgt tpd",
+}.items():
+    for _c in _cmds.split():
+        PERM_OF[_c] = _perm
+
+
+def perm_needed(p):
+    cmd = p[0]
+    if cmd == "k":
+        return "vote" if len(p) > 2 and p[2] == "vote" else "buttons"
+    if cmd.startswith("sx"):
+        return "settings" if len(p) > 1 and p[1] == "g" else "sig"
+    return PERM_OF.get(cmd)
+
+
+def bot_info():
+    if BOT["id"] is None:
+        r = call("getMe")
+        if r.get("ok"):
+            BOT["id"] = r["result"]["id"]
+            BOT["username"] = r["result"].get("username", "")
+    return BOT
+
+
+def parse_channel(m):
+    fo = m.get("forward_origin") or {}
+    if fo.get("type") == "channel" and fo.get("chat"):
+        return fo["chat"]["id"]
+    fc = m.get("forward_from_chat")
+    if fc and fc.get("type") == "channel":
+        return fc["id"]
+    t = (m.get("text") or "").strip()
+    mm = re.fullmatch(r"(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})(?:/\d+)?/?", t)
+    if mm:
+        return "@" + mm.group(1)
+    if re.fullmatch(r"-100\d{6,}", t):
+        return int(t)
+    if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,}", t):
+        return "@" + t.lstrip("@")
+    return None
+
+
+def channel_store(chat):
+    return "@" + chat["username"] if chat.get("username") else str(chat["id"])
+
+
+def check_channel(ref):
+    """('ok'|'notfound'|'notchannel'|'notadmin'|'missing', chat, message)"""
+    info = bot_info()
+    r = call("getChat", chat_id=ref)
+    if not r.get("ok"):
+        return "notfound", None, "کانال پیدا نشد. آیدی رو چک کن (کانال خصوصی رو با فوروارد یا آیدی -100... بده)."
+    chat = r["result"]
+    if chat.get("type") != "channel":
+        return "notchannel", chat, "این یه کانال نیست (گروه یا چت دیگه‌ایه)."
+    r2 = call("getChatMember", chat_id=chat["id"], user_id=info["id"])
+    res = r2.get("result", {}) if r2.get("ok") else {}
+    status = res.get("status")
+    if status not in ("administrator", "creator"):
+        return "notadmin", chat, "بات هنوز توی کانال ادمین نیست."
+    missing = []
+    if status == "administrator":
+        if not res.get("can_post_messages"):
+            missing.append("Post messages")
+        if not res.get("can_edit_messages"):
+            missing.append("Edit messages of others")
+    if missing:
+        return "missing", chat, "دسترسی‌های ناقص بات: " + "، ".join(missing)
+    return "ok", chat, ""
+
+
+def channel_in_use(store, exclude=None):
+    key = store.lower()
+    if chan_of_owner().lower() == key:
+        return True
+    return any(str(r.get("channel", "")).lower() == key for u, r in USERS.items()
+               if u != str(exclude) and r.get("status") in ("active", "banned", "approved"))
+
+
+def chan_of_owner():
+    return CHANNEL
+
+
+# ---------------------------------------------------------------- guest side (not an admin yet)
+def guest_show(uid, screen, mid=None):
+    text, markup = screen
+    key = str(uid)
+    mid = mid or gpanel.get(key)
+    if mid:
+        r = call("editMessageText", chat_id=uid, message_id=mid, text=text, reply_markup=markup)
+        if r.get("ok") or "not modified" in err(r):
+            gpanel[key] = mid
+            return
+    r = call("sendMessage", chat_id=uid, text=text, reply_markup=markup)
+    if r.get("ok"):
+        gpanel[key] = r["result"]["message_id"]
+
+
+def guest_fresh(uid, screen):
+    key = str(uid)
+    if gpanel.get(key):
+        call("deleteMessage", chat_id=uid, message_id=gpanel[key])
+        gpanel[key] = None
+    guest_show(uid, screen)
+
+
+def screen_guest_home(uid):
+    rec = USERS.get(str(uid))
+    st = rec.get("status") if rec else None
+    lines = ["🎛 پنل مدیریت کانال", "\nاین بات برای مدیریت کانال‌هاست. برای استفاده باید ادمین بشی."]
+    rows = []
+    if st == "banned":
+        lines.append("\n🚫 دسترسی تو مسدود شده.")
+    elif st == "pending":
+        lines.append("\n⏳ درخواستت ارسال شده و منتظر تأیید صاحب بات هست.")
+        rows.append([B("❌ لغو درخواست", "gc")])
+    elif st == "approved":
+        lines.append("\n✅ درخواستت تأیید شده. تنظیمات رو کامل کن.")
+        rows.append([B("▶️ ادامه‌ی تنظیمات", "gw")])
+    elif st in ("rejected", "removed"):
+        lines.append("\n❌ درخواست یا دسترسی قبلی تو بسته شده.")
+        rows.append([B("🔁 درخواست دوباره", "gr")])
+    else:
+        rows.append([B("🙋 درخواست ادمینی", "gr")])
+    return "\n".join(lines), kb(*rows)
+
+
+def screen_guest_agree():
+    return ("🙋 درخواست ادمینی\n\n"
+            "• اول صاحب بات درخواستت رو تأیید می‌کنه.\n"
+            "• بعد آیدی عددی و کانالت رو می‌گیرم و ازت می‌خوام بات رو توی کانالت ادمین کنی.\n"
+            "• صاحب بات دسترسی‌هات رو کنترل می‌کنه و می‌تونه پست‌هایی که می‌سازی و گزارش فعالیتت رو ببینه.\n\n"
+            "موافقی؟",
+            kb([B("✅ موافقم، درخواست بده", "gr1")], [B("❌ انصراف", "gh")]))
+
+
+def g_prompt(text):
+    return text, kb([B("❌ انصراف", "gh")])
+
+
+def g_id_screen(uid):
+    return (f"مرحله ۱ از ۳: آیدی عددی\n\nآیدی عددی اکانتی که الان باهاش چت می‌کنی: {uid}\n"
+            "همین رو تأیید کن (یا آیدی عددیت رو بفرست).",
+            kb([B(f"✅ آیدی من درسته ({uid})", "gi")], [B("❌ انصراف", "gh")]))
+
+
+def g_channel_screen():
+    return g_prompt("مرحله ۲ از ۳: کانال\n\nیکی از این‌ها رو بفرست:\n• @username کانال\n• لینک t.me/username\n"
+                    "• آیدی عددی (شبیه -100123...)\n• یه پست از کانال رو فوروارد کن")
+
+
+def g_admin_screen(msg):
+    u = bot_info().get("username", "")
+    return (f"مرحله ۳ از ۳: بات رو ادمین کن\n\n⚠️ {msg}\n\n"
+            f"بات @{u} رو توی کانالت ادمین کن با این دسترسی‌ها:\n• Post messages\n• Edit messages of others\n\n"
+            "بعدش «بررسی دوباره» رو بزن.",
+            kb([B("🔄 بررسی دوباره", "gv")], [B("❌ انصراف", "gh")]))
+
+
+def g_verify(uid):
+    key = str(uid)
+    w = wiz[key]
+    code, chat, msg = check_channel(w["ref"])
+    if code in ("notfound", "notchannel"):
+        w["step"] = "channel"
+        guest_show(uid, g_prompt(f"⚠️ {msg}\n\nدوباره کانال رو بفرست:"))
+        return
+    store = channel_store(chat)
+    if channel_in_use(store, exclude=uid):
+        w["step"] = "channel"
+        guest_show(uid, g_prompt("⚠️ این کانال قبلاً برای کس دیگه‌ای ثبت شده.\nکانال دیگه‌ای بفرست:"))
+        return
+    if code != "ok":
+        w["step"] = "notadmin"
+        guest_show(uid, g_admin_screen(msg))
+        return
+    rec = USERS[key]
+    rec.update(status="active", channel=store, channel_title=chat.get("title", ""), activated=time.time())
+    rec.setdefault("perms", dict(DEFAULT_PERMS))
+    save_users()
+    wiz.pop(key, None)
+    call("sendMessage", chat_id=OWNER,
+         text=f"✅ ادمین جدید فعال شد\n\n👤 {rec.get('name')} @{rec.get('username') or '-'} [{uid}]\n"
+              f"📣 {chat.get('title', '')} ({store})\n\nدسترسی‌هاش رو تنظیم کن:",
+         reply_markup=kb([B("🔐 دسترسی‌ها", f"pe:{uid}")]))
+    guest_show(uid, ("🎉 همه‌چیز آماده‌ست! حالا می‌تونی از پنل استفاده کنی.\n"
+                     "(دسترسی‌هات رو صاحب بات تنظیم می‌کنه.)", kb([B("🎛 باز کردن پنل", "gp")])))
+
+
+def guest_message(m):
+    uid = m["from"]["id"]
+    key = str(uid)
+    text = (m.get("text") or "").strip()
+    if text.startswith("/start") or key not in wiz:
+        wiz.pop(key, None)
+        guest_fresh(uid, screen_guest_home(uid))
+        return
+    w = wiz[key]
+    if w["step"] == "id":
+        call("deleteMessage", chat_id=uid, message_id=m["message_id"])
+        if text.translate(FA_DIGITS) == key:
+            w["step"] = "channel"
+            guest_show(uid, g_channel_screen())
+        else:
+            guest_show(uid, (f"⚠️ این آیدی با اکانتی که باهاش چت می‌کنی ({uid}) فرق داره.\n"
+                             "باید آیدی همین اکانت باشه.", g_id_screen(uid)[1]))
+    elif w["step"] in ("channel", "notadmin"):
+        ref = parse_channel(m)
+        if ref is None:
+            guest_show(uid, g_prompt("⚠️ کانال رو تشخیص ندادم. @username، لینک t.me، آیدی -100... یا یه پست "
+                                     "فوروارد‌شده بفرست:"))
+            return
+        w["ref"] = ref
+        g_verify(uid)
+
+
+def guest_callback(cq):
+    qid = cq["id"]
+    uid = cq["from"]["id"]
+    key = str(uid)
+    cmd = cq.get("data", "").split(":")[0]
+    mid = cq["message"]["message_id"]
+    gpanel[key] = mid
+    rec = USERS.get(key)
+    st = rec.get("status") if rec else None
+    note = None
+    try:
+        if cmd == "gp":
+            if is_active_admin(uid):
+                call("deleteMessage", chat_id=uid, message_id=mid)
+                gpanel[key] = None
+                with ctx(uid):
+                    state.clear()
+                    fresh_panel(screen_main())
+            else:
+                guest_show(uid, screen_guest_home(uid))
+        elif cmd == "gh":
+            wiz.pop(key, None)
+            guest_show(uid, screen_guest_home(uid))
+        elif cmd == "gr":
+            if st == "banned":
+                note = "دسترسی تو مسدوده"
+            elif st in (None, "rejected", "removed"):
+                guest_show(uid, screen_guest_agree())
+            else:
+                guest_show(uid, screen_guest_home(uid))
+        elif cmd == "gr1":
+            if st not in (None, "rejected", "removed"):
+                guest_show(uid, screen_guest_home(uid))
+            else:
+                u = cq["from"]
+                name = (u.get("first_name", "") + " " + u.get("last_name", "")).strip() or "—"
+                r = USERS.setdefault(key, {})
+                r.update(name=name, username=u.get("username", ""), status="pending", created=time.time())
+                save_users()
+                sent = call("sendMessage", chat_id=OWNER,
+                            text=f"📥 درخواست ادمینی\n\n👤 {name} @{u.get('username') or '-'}\n🆔 {uid}",
+                            reply_markup=kb([B("✅ تأیید", f"ay:{uid}"), B("❌ رد", f"an:{uid}")]))
+                guest_show(uid, ("✅ درخواستت ارسال شد. بعد از تأیید بهت خبر می‌دم.", kb()))
+                if not sent.get("ok"):
+                    note = "⚠️ صاحب بات هنوز بات رو استارت نکرده؛ بهش بگو /start بزنه."
+        elif cmd == "gc":
+            if st == "pending":
+                USERS.pop(key, None) if not (rec or {}).get("log") else rec.update(status="removed")
+                save_users()
+            guest_show(uid, screen_guest_home(uid))
+        elif cmd == "gw":
+            if st != "approved":
+                guest_show(uid, screen_guest_home(uid))
+            else:
+                wiz[key] = {"step": "id"}
+                guest_show(uid, g_id_screen(uid))
+        elif cmd == "gi" and key in wiz and wiz[key]["step"] == "id":
+            wiz[key]["step"] = "channel"
+            guest_show(uid, g_channel_screen())
+        elif cmd == "gv" and key in wiz and wiz[key].get("ref") is not None:
+            g_verify(uid)
+        else:
+            guest_show(uid, screen_guest_home(uid))
+    finally:
+        call("answerCallbackQuery", callback_query_id=qid, **({"text": note[:200], "show_alert": True} if note else {}))
+
+
+# ---------------------------------------------------------------- owner side: manage admins
+def link_of(chan_s):
+    return f"https://t.me/{chan_s[1:]}" if str(chan_s).startswith("@") else ""
+
+
+def user_drafts(uid):
+    return {k: d for k, d in drafts.items() if dchat(d) == int(uid)}
+
+
+def screen_admins():
+    lines = ["👥 ادمین‌ها"]
+    rows = []
+    shown = [(u, r) for u, r in USERS.items() if r.get("status") in ("active", "pending", "approved", "banned")]
+    if not shown:
+        lines.append("\nهنوز ادمینی نداری. کسایی که بخوان ادمین بشن توی بات /start می‌زنن و درخواست می‌دن.")
+    for u, r in shown[:25]:
+        rows.append([B(f"{STATUS_ICON.get(r.get('status'), '')} {r.get('name', '?')} — {r.get('channel') or 'بدون کانال'}"[:60],
+                       f"au:{u}")])
+    on = settings_owner.get("notify_admin_pub", True)
+    rows.append([B(f"🔔 اعلان انتشار ادمین‌ها: {'روشن ✅' if on else 'خاموش ⛔'}", "ntp")])
+    rows.append([B("🏠 منو", "m")])
+    return "\n".join(lines), kb(*rows)
+
+
+def screen_admin_card(uid, note=""):
+    r = USERS[uid]
+    ds = user_drafts(uid)
+    pub = sum(1 for d in ds.values() if d.get("published"))
+    queued = sum(1 for d in ds.values() if d.get("queued") and not d.get("published"))
+    perms = r.get("perms", {})
+    lines = [f"👤 {r.get('name')} @{r.get('username') or '-'}", f"🆔 {uid}",
+             f"وضعیت: {STATUS_ICON.get(r.get('status'), '')} {r.get('status')}"]
+    if note:
+        lines.insert(0, note + "\n")
+    if r.get("channel"):
+        lines.append(f"📣 {r.get('channel_title') or ''} ({r['channel']}) {link_of(r['channel'])}".strip())
+    lines.append(f"\n📄 پست‌ها: {len(ds)} (منتشرشده: {pub}، توی صف: {queued})")
+    lines.append("🔐 دسترسی‌ها: " + (" ".join(label.split()[0] for k, label in PERMS if perms.get(k)) or "هیچ"))
+    rows = [[B("🔐 دسترسی‌ها", f"pe:{uid}"), B("📄 پست‌ها", f"pd:{uid}")],
+            [B("🧾 گزارش فعالیت", f"al:{uid}")],
+            [B("✅ رفع مسدودی" if r.get("status") == "banned" else "🚫 مسدود کردن", f"bn:{uid}"),
+             B("🗑 حذف ادمین", f"ax:{uid}")],
+            [B("🔙 بازگشت", "am")]]
+    return "\n".join(lines), kb(*rows)
+
+
+def screen_perms(uid):
+    r = USERS[uid]
+    perms = r.get("perms", {})
+    rows = [[B(f"{'✅' if perms.get(k) else '⛔'} {label}", f"pm:{uid}:{k}")] for k, label in PERMS]
+    rows.append([B("✅ همه", f"pa:{uid}:all"), B("⛔ هیچ‌کدوم", f"pa:{uid}:none")])
+    rows.append([B("🔙 بازگشت", f"au:{uid}")])
+    return (f"🔐 دسترسی‌های {r.get('name')}\n\nبا زدن هر مورد روشن/خاموش می‌شه (همون لحظه اعمال می‌شه).",
+            kb(*rows))
+
+
+def screen_docs(uid):
+    ds = user_drafts(uid)
+    rows = []
+    for did in sorted(ds, key=int, reverse=True)[:15]:
+        d = ds[did]
+        mark = "✅" if d.get("published") else ("📥" if d.get("queued") else ("⏰" if d.get("at") else "📝"))
+        rows.append([B(f"{mark} #{did} {d.get('snip', '')[:25]}", f"vw:{did}")])
+    rows.append([B("🔙 بازگشت", f"au:{uid}")])
+    return (f"📄 پست‌های {USERS[uid].get('name')}" + ("" if ds else "\n\nهنوز پستی نساخته."), kb(*rows))
+
+
+def screen_view(did):
+    d = drafts[did]
+    uid = str(dchat(d))
+    r = USERS.get(uid, {})
+    lines = [f"👁 پست #{did} از {r.get('name', uid)}", f"محتوا: {d.get('snip', '')}",
+             f"دکمه‌ها: {sum(len(x) for x in d['rows'])}"]
+    if d.get("published"):
+        lines.append("وضعیت: ✅ منتشر شده" + (f"\n{link_of(d['chan'])}/{d['cmid']}" if str(d.get("chan", "")).startswith("@") else ""))
+    elif d.get("queued"):
+        lines.append("وضعیت: 📥 توی صف")
+    elif d.get("at"):
+        lines.append(f"وضعیت: ⏰ زمان‌بندی برای {fmt_ts(d['at'])}")
+    else:
+        lines.append("وضعیت: 📝 پیش‌نویس")
+    return "\n".join(lines), kb([B("🔙 بازگشت", f"pd:{uid}")])
+
+
+def screen_log(uid):
+    log = USERS[uid].get("log", [])[-20:]
+    lines = [f"🧾 گزارش فعالیت {USERS[uid].get('name')}\n"]
+    for ts, text in reversed(log):
+        lines.append(f"{fmt_ts(ts)}  {text}")
+    if not log:
+        lines.append("هنوز فعالیتی ثبت نشده.")
+    return "\n".join(lines), kb([B("🔙 بازگشت", f"au:{uid}")])
+
+
+def handle_admin_cb(cq, p):
+    qid = cq["id"]
+    mid = cq["message"]["message_id"]
+    cmd = p[0]
+    a = p[1] if len(p) > 1 else None
+    b = p[2] if len(p) > 2 else None
+    note = None
+    alert = False
+
+    if cmd in ("ay", "an"):
+        r = USERS.get(a)
+        if not r or r.get("status") != "pending":
+            note, alert = "این درخواست دیگه معتبر نیست", True
+        elif cmd == "ay":
+            r["status"] = "approved"
+            r.setdefault("perms", dict(DEFAULT_PERMS))
+            save_users()
+            call("sendMessage", chat_id=int(a), text="🎉 درخواستت تأیید شد! حالا تنظیمات رو کامل کن.",
+                 reply_markup=kb([B("▶️ شروع تنظیمات", "gw")]))
+            call("editMessageText", chat_id=OWNER, message_id=mid,
+                 text=f"✅ تأیید شد: {r.get('name')} [{a}]\nوقتی کانالش رو وارد کرد بهت خبر می‌دم.",
+                 reply_markup=kb([B("🔐 دسترسی‌ها", f"pe:{a}")]))
+        else:
+            r["status"] = "rejected"
+            save_users()
+            call("sendMessage", chat_id=int(a), text="❌ متأسفانه درخواستت رد شد.")
+            call("editMessageText", chat_id=OWNER, message_id=mid, text=f"❌ رد شد: {r.get('name')} [{a}]")
+        call("answerCallbackQuery", callback_query_id=qid,
+             **({"text": note, "show_alert": alert} if note else {}))
+        return
+
+    if ui.get("view") and cmd != "vw":
+        call("deleteMessage", chat_id=OWNER, message_id=ui["view"])
+        ui["view"] = None
+    ui["panel"] = mid
+    state.clear()
+    if a is not None and cmd not in ("vw",) and a not in USERS:
+        show(screen_admins())
+        call("answerCallbackQuery", callback_query_id=qid)
+        return
+
+    if cmd == "am":
+        show(screen_admins())
+    elif cmd == "au":
+        show(screen_admin_card(a))
+    elif cmd == "pe":
+        show(screen_perms(a))
+    elif cmd == "pm":
+        perms = USERS[a].setdefault("perms", dict(DEFAULT_PERMS))
+        perms[b] = not perms.get(b, False)
+        save_users()
+        show(screen_perms(a))
+    elif cmd == "pa":
+        USERS[a]["perms"] = {k: (b == "all") for k, _ in PERMS}
+        save_users()
+        show(screen_perms(a))
+    elif cmd == "pd":
+        show(screen_docs(a))
+    elif cmd == "vw":
+        d = drafts.get(a)
+        if not d:
+            note, alert = "این پست دیگه وجود نداره", True
+        else:
+            with ctx(dchat(d)):
+                r, _ = deliver(a, OWNER)
+            if r.get("ok"):
+                ui["view"] = r["result"]["message_id"]
+            else:
+                note, alert = ("⚠️ " + err(r))[:200], True
+            show(screen_view(a))
+    elif cmd == "al":
+        show(screen_log(a))
+    elif cmd == "bn":
+        r = USERS[a]
+        if r.get("status") == "banned":
+            r["status"] = "active" if r.get("channel") else "approved"
+            call("sendMessage", chat_id=int(a), text="✅ دسترسی تو دوباره فعال شد.")
+        else:
+            r["status"] = "banned"
+            states.pop(int(a), None)
+            call("sendMessage", chat_id=int(a), text="🚫 دسترسی تو به بات مسدود شد.")
+        save_users()
+        show(screen_admin_card(a))
+    elif cmd == "ax":
+        show((f"مطمئنی دسترسی {USERS[a].get('name')} حذف بشه؟\nپست‌ها و گزارش‌هاش برای تو می‌مونن.",
+              kb([B("✅ بله، حذف کن", f"axy:{a}"), B("🔙 نه", f"au:{a}")])))
+    elif cmd == "axy":
+        USERS[a]["status"] = "removed"
+        states.pop(int(a), None)
+        save_users()
+        call("sendMessage", chat_id=int(a), text="🗑 دسترسی ادمینی تو حذف شد.")
+        show(screen_admins())
+    elif cmd == "ntp":
+        settings_owner["notify_admin_pub"] = not settings_owner.get("notify_admin_pub", True)
+        save_settings()
+        show(screen_admins())
+    call("answerCallbackQuery", callback_query_id=qid,
+         **({"text": note, "show_alert": alert} if note else {}))
+
+
+def route_message(m):
+    if m.get("chat", {}).get("type") != "private" or "from" not in m:
+        return
+    uid = m["from"]["id"]
+    if uid == OWNER or is_active_admin(uid):
+        with ctx(uid):
+            handle_message(m)
+    else:
+        guest_message(m)
+
+
+def route_callback(cq):
+    data = cq.get("data", "")
+    uid = cq["from"]["id"]
+    if data.startswith(("p:", "v:")):
+        handle_callback(cq)
+        return
+    cmd = data.split(":")[0]
+    if (uid == OWNER or is_active_admin(uid)) and cmd not in GUEST_CMDS:
+        with ctx(uid):
+            handle_callback(cq)
+    else:
+        guest_callback(cq)
 
 
 PENDING = {}
@@ -1531,18 +2272,26 @@ def main():
               "on your host, or edit TOKEN at the top of bot.py.")
         return
     offset = 0
-    print("Bot is running... (press Ctrl+C to stop)")
+    bot_info()
+    print("Bot is running... (press Ctrl+C to stop)", flush=True)
+    if env("STARTUP_NOTICE"):
+        call("sendMessage", chat_id=OWNER, text="✅ بات روشن شد. برای باز کردن پنل /start بزن.")
     while True:
-        try:
-            run_scheduler()
-        except Exception as e:
-            print("Scheduler error:", repr(e))
+        for uid_ in active_users():
+            try:
+                with ctx(uid_):
+                    run_scheduler()
+            except Exception as e:
+                print("Scheduler error:", repr(e))
         res = call("getUpdates", offset=offset, timeout=20,
                    allowed_updates=["message", "callback_query", "channel_post",
                                     "message_reaction_count"])
         if not res.get("ok"):
             msg = err(res)
             print("Error:", msg)
+            if "Unauthorized" in msg:
+                print("-> The bot token is invalid or was revoked. Exiting.", flush=True)
+                sys.exit(3)
             if "10060" in msg or "timed out" in msg or "unreachable" in msg.lower():
                 print("-> Cannot reach Telegram. Turn on your VPN (full/system mode) "
                       "or set PROXY at the top of bot.py.")
@@ -1551,15 +2300,22 @@ def main():
         for u in res.get("result", []):
             offset = u["update_id"] + 1
             try:
-                if "message" in u and u["message"]["from"]["id"] == OWNER \
-                        and u["message"]["chat"]["type"] == "private":
-                    handle_message(u["message"])
+                if "message" in u:
+                    route_message(u["message"])
                 elif "callback_query" in u:
-                    handle_callback(u["callback_query"])
+                    route_callback(u["callback_query"])
                 elif "channel_post" in u:
-                    handle_channel_post(u["channel_post"])
+                    cp = u["channel_post"]
+                    owner_of = user_for_chat(cp.get("chat", {}))
+                    if owner_of is not None:
+                        with ctx(owner_of):
+                            handle_channel_post(cp)
                 elif "message_reaction_count" in u:
-                    handle_rx(u["message_reaction_count"])
+                    rc = u["message_reaction_count"]
+                    owner_of = user_for_chat(rc.get("chat", {}))
+                    if owner_of is not None:
+                        with ctx(owner_of):
+                            handle_rx(rc)
             except Exception as e:
                 print("Handler error:", repr(e))
 
