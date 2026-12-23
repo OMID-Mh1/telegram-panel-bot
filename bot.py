@@ -16,10 +16,14 @@ def env(*names, default=""):
     return default
 
 
-# Values come from the host's Environment Variables if they exist
-# (BOT_TOKEN / OWNER_ID / CHANNEL); otherwise edit the defaults here.
-TOKEN = env("BOT_TOKEN", "TOKEN", "TELEGRAM_TOKEN", default="8283522134:AAEYcjE34vQzj3hK_RVQVMG9VV9bafWA3fE")
-OWNER = int(env("OWNER_ID", "OWNER", default="1360855756"))
+# All secrets and deployment-specific values must be set as environment variables.
+# TELEGRAM_BOT_TOKEN is checked first because many hosting providers expose this name.
+TOKEN = env("TELEGRAM_BOT_TOKEN", "BOT_TOKEN", "TELEGRAM_TOKEN", "TOKEN")
+OWNER_RAW = env("OWNER_ID", "OWNER", default="1360855756")
+try:
+    OWNER = int(OWNER_RAW)ش
+except (TypeError, ValueError):
+    raise SystemExit("ERROR: OWNER_ID must be a numeric Telegram user ID.")
 CHANNEL = env("CHANNEL", default="@omidaw")
 # Proxy (only if Telegram is blocked and your VPN is a proxy-type app).
 # Leave empty "" if your VPN works for the whole system.
@@ -30,16 +34,41 @@ DATA_DIR = env("DATA_DIR", default=os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(DATA_DIR, exist_ok=True)
 # ======================
 
-API = f"https://api.telegram.org/bot{TOKEN}"
+API = f"https://api.telegram.org/bot{TOKEN}" if TOKEN else ""
+
+
+def load_json(path, default):
+    """Load a data file safely; keep the original file if it is malformed."""
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            value = json.load(f)
+        return value if isinstance(value, type(default)) else default
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"WARNING: Could not read {os.path.basename(path)}: {exc}", flush=True)
+        return default
+
+
+def save_json(path, value):
+    """Atomic JSON write to reduce corruption if the host restarts mid-write."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 DB = os.path.join(DATA_DIR, "panel_drafts.json")
-drafts = json.load(open(DB, encoding="utf-8")) if os.path.exists(DB) else {}
+drafts = load_json(DB, {})
 SETTINGS = os.path.join(DATA_DIR, "panel_settings.json")
-settings_owner = json.load(open(SETTINGS, encoding="utf-8")) if os.path.exists(SETTINGS) else {}
+settings_owner = load_json(SETTINGS, {})
 POSTS = os.path.join(DATA_DIR, "channel_posts.json")
-posts_owner = json.load(open(POSTS, encoding="utf-8")) if os.path.exists(POSTS) else {}
+posts_owner = load_json(POSTS, {})
 AR_CHOICES = ["👍", "🔥", "🎉", "💯", "😍", "🤩", "👏", "🏆"]
 ADMINS = os.path.join(DATA_DIR, "panel_admins.json")
-USERS = json.load(open(ADMINS, encoding="utf-8")) if os.path.exists(ADMINS) else {}
+USERS = load_json(ADMINS, {})
 
 # ---- who is acting? The owner, or an approved admin (each has own settings/posts/state)
 CTX = {"uid": OWNER}
@@ -184,8 +213,7 @@ COLORS = {"primary": "🔵 آبی", "success": "🟢 سبز", "danger": "🔴 ق
 
 # ---------------------------------------------------------------- helpers
 def save():
-    with open(DB, "w", encoding="utf-8") as f:
-        json.dump(drafts, f, ensure_ascii=False)
+    save_json(DB, drafts)
 
 
 if PROXY:
@@ -196,14 +224,12 @@ else:
 
 
 def save_users():
-    with open(ADMINS, "w", encoding="utf-8") as f:
-        json.dump(USERS, f, ensure_ascii=False)
+    save_json(ADMINS, USERS)
 
 
 def save_settings():
     if is_owner():
-        with open(SETTINGS, "w", encoding="utf-8") as f:
-            json.dump(settings_owner, f, ensure_ascii=False)
+        save_json(SETTINGS, settings_owner)
     else:
         save_users()
 
@@ -212,8 +238,7 @@ def save_posts():
     for k in sorted(posts, key=int)[:-300]:   # keep only the last 300 posts
         del posts[k]
     if is_owner():
-        with open(POSTS, "w", encoding="utf-8") as f:
-            json.dump(posts_owner, f, ensure_ascii=False)
+        save_json(POSTS, posts_owner)
     else:
         save_users()
 
@@ -239,6 +264,8 @@ def post_link(mid):
 
 
 def call(method, **data):
+    if not TOKEN:
+        return {"ok": False, "description": "Bot token is not configured (TELEGRAM_BOT_TOKEN)."}
     for k in ("chat_id", "from_chat_id"):
         if isinstance(data.get(k), str) and re.fullmatch(r"-?\d+", data[k]):
             data[k] = int(data[k])
@@ -2267,12 +2294,25 @@ PENDING = {}
 
 
 def main():
-    if TOKEN == "PUT_YOUR_TOKEN_HERE":
-        print("ERROR: bot token is not set. Set the BOT_TOKEN environment variable "
-              "on your host, or edit TOKEN at the top of bot.py.")
+    if not TOKEN:
+        print("ERROR: Bot token is missing. Set TELEGRAM_BOT_TOKEN in the host Environment Variables.", flush=True)
         return
+    if OWNER <= 0:
+        print("ERROR: OWNER_ID must be your numeric Telegram user ID.", flush=True)
+        return
+
+    # Validate the token before starting polling; this makes hosting errors explicit.
+    me = call("getMe")
+    if not me.get("ok"):
+        print("ERROR: Telegram getMe failed: " + err(me), flush=True)
+        if "Unauthorized" in err(me):
+            print("Check TELEGRAM_BOT_TOKEN. Revoke any token that was exposed and set the new token only in host variables.", flush=True)
+        return
+    BOT["id"] = me["result"]["id"]
+    BOT["username"] = me["result"].get("username", "")
+    print(f"Connected to Telegram bot: @{BOT['username']}", flush=True)
+
     offset = 0
-    bot_info()
     print("Bot is running... (press Ctrl+C to stop)", flush=True)
     if env("STARTUP_NOTICE"):
         call("sendMessage", chat_id=OWNER, text="✅ بات روشن شد. برای باز کردن پنل /start بزن.")
