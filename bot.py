@@ -17,7 +17,13 @@ def env(*names, default=""):
 
 # Values come from the host's Environment Variables if they exist
 # (BOT_TOKEN / OWNER_ID / CHANNEL); otherwise edit the defaults here.
-TOKEN = env("BOT_TOKEn", "TOKEN", "TELEGRAM_TOKEN", default="8283522134:AAGoWZcnbfTW0TfmMu5RfDEP671VETavxIw")
+TOKEN = env(
+    "TELEGRAM_BOT_TOKEN",
+    "BOT_TOKEN",
+    "TOKEN",
+    "TELEGRAM_TOKEN",
+    default="8283522134:AAEYcjE34vQzj3hK_RVQVMG9VV9bafWA3fE"
+)
 OWNER = int(env("OWNER_ID", "OWNER", default="1360855756"))
 CHANNEL = env("CHANNEL", default="@omidaw")
 # Proxy (only if Telegram is blocked and your VPN is a proxy-type app).
